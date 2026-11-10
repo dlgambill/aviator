@@ -845,6 +845,7 @@ def model_system(R) -> str:
         "GOAL: the best-looking print at the fastest speed that still looks that good: spend time only where someone will see it, and never slow a whole print down for detail it does not have. Change something only when the model gives you a reason; do not list a setting whose value the project already has.",
         house_line(R),
         "These keys can be applied with one click, so prefer them: " + ", ".join(TUNE) + ". Other Orca keys are allowed but are shown as advice to set by hand.",
+        "Write in American English (color, not colour).",
         "Answer with ONE JSON object and nothing else, no code fence, this shape:",
         '{"summary":"one sentence on what this model needs","settings":[{"key":"brim_width","label":"Brim width","value":"8 mm","set":"8","from":"5 mm","why":"tall part on a small base"}],"structural":{"is":false,"why":null},"watch":["short warnings, most important first"],"orientation":"one sentence, or null if the plate is fine as is"}',
         'settings: at most 14 entries, most consequential first; "from" is the current value when yours differs, else null; "why" under 20 words. watch: at most 5. Keep values in the units Orca shows.',
