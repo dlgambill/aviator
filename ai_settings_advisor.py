@@ -404,7 +404,13 @@ PROJECT_KEYS = [
     "brim_type", "brim_width", "skirt_loops", "curr_bed_type",
     "nozzle_temperature", "nozzle_temperature_initial_layer", "hot_plate_temp", "textured_plate_temp", "cool_plate_temp",
     "fan_min_speed", "fan_max_speed", "slow_down_layer_time", "overhang_fan_speed",
-    "outer_wall_speed", "inner_wall_speed", "sparse_infill_speed", "initial_layer_speed",
+    "outer_wall_speed", "inner_wall_speed", "sparse_infill_speed", "internal_solid_infill_speed", "top_surface_speed",
+    "gap_infill_speed", "bridge_speed", "overhang_2_4_speed", "overhang_3_4_speed", "overhang_4_4_speed",
+    "initial_layer_speed", "initial_layer_infill_speed", "travel_speed",
+    "default_acceleration", "outer_wall_acceleration", "inner_wall_acceleration", "top_surface_acceleration",
+    "line_width", "outer_wall_line_width", "inner_wall_line_width", "sparse_infill_line_width", "top_surface_line_width",
+    "filament_max_volumetric_speed", "machine_max_speed_x", "machine_max_speed_y", "machine_max_acceleration_x",
+    "brim_object_gap",
     "seam_position", "ironing_type", "detect_thin_wall", "only_one_wall_top", "xy_hole_compensation", "elefant_foot_compensation",
     "filament_type", "filament_settings_id", "filament_vendor",
 ]
@@ -559,6 +565,7 @@ TUNE = {
     "support_on_build_plate_only": _bool(),
     "brim_type": _one_of("auto_brim", "brim_ears", "outer_only", "inner_only", "outer_and_inner", "no_brim"),
     "brim_width": _num(0, 20),
+    "brim_object_gap": _num(0, 2),
     "skirt_loops": _num(0, 10, True),
     "enable_prime_tower": _bool(),
     "prime_volume": _num(0, 150),
@@ -573,6 +580,13 @@ TUNE = {
     "inner_wall_speed": _num(10, 600),
     "sparse_infill_speed": _num(10, 600),
     "initial_layer_speed": _num(5, 200),
+    "internal_solid_infill_speed": _num(10, 600),
+    "top_surface_speed": _num(10, 500),
+    "gap_infill_speed": _num(10, 500),
+    "bridge_speed": _num(5, 300),
+    "overhang_3_4_speed": _num(5, 300),
+    "overhang_4_4_speed": _num(5, 300),
+    "travel_speed": _num(50, 1000),
     "nozzle_temperature": _num(170, 320, True, True),
     "nozzle_temperature_initial_layer": _num(170, 320, True, True),
     "hot_plate_temp": _num(0, 120, True, True),
@@ -648,7 +662,7 @@ def normalize(key, raw):
 
 # The shop's defaults (Danny's, same as the Hub's). Every one is a setting in the
 # panel; a blank field turns that rule off.
-HOUSE = {"infill": "12%", "infillPct": 12, "pattern": "gyroid", "minLayer": 0.16, "primeVolume": None, "ribLength": None, "towerBrim": None}
+HOUSE = {"infill": "12%", "infillPct": 12, "pattern": "gyroid", "minLayer": 0.16, "primeVolume": None, "ribLength": None, "towerBrim": None, "brimGap": 0.2}
 PATTERNS = TUNE["sparse_infill_pattern"]["vals"]
 FLEXI_RE = re.compile(r"\b(flexi|flexy|articulated|articulating)\b", re.I)
 SUPPORT_KEYS = {"enable_support", "support_type", "support_threshold_angle", "support_on_build_plate_only"}
@@ -684,6 +698,8 @@ def house_conf(h: dict | None) -> dict:
     }
     for k, lo, hi in (("primeVolume", 1, 150), ("ribLength", 0, 50), ("towerBrim", 0, 20)):
         out[k] = num_or_off(k, None, lo, hi)
+    # A brim, when there is one, is outer only with this gap (Danny, 2026-11-09).
+    out["brimGap"] = num_or_off("brimGap", HOUSE["brimGap"], 0, 2)
     return out
 
 
@@ -776,7 +792,37 @@ def house_rules(ps, settings, h):
                 v = _fmt_num(R[PRIME_KEYS[k][0]])
                 kept.append({"key": k, "label": PRIME_KEYS[k][1], "value": v, "set": v, "why": "house prime tower"})
         out = kept
-    return {"settings": out, "notes": notes}
+    return brim_rules(ps, R, {"settings": out, "notes": notes})
+
+
+def brim_rules(ps, R, res):
+    """A brim, when a part has one, is outer only with the shop's gap. Whether there is one is the
+    AI's brim_type when it set one, else the project's; no brim stays no brim, and the width stays
+    the AI's. The AI's own gap is replaced by the shop's. Same rule as the Hub's 2.47.8."""
+    if R.get("brimGap") is None:
+        return res
+    settings, notes, ai_type = [], res["notes"], None
+    for row in res["settings"]:
+        if row.get("key") == "brim_object_gap":
+            notes.append({"key": "brim_object_gap", "value": str(row.get("value") or ""), "reason": f"house rule: the brim gap is the shop's ({_fmt_num(R['brimGap'])} mm)"})
+            continue
+        if row.get("key") == "brim_type":
+            ai_type = ai_type or row
+            continue
+        settings.append(row)
+    ai_norm = (normalize("brim_type", _val_of(ai_type)).get("value") or _val_of(ai_type).strip()) if ai_type else None
+    kind = ai_norm if ai_type else str((ps or {}).get("brim_type") or "auto_brim")  # Orca's own default is auto
+    if kind == "no_brim":
+        if ai_type:
+            settings.append(ai_type)
+        return {"settings": settings, "notes": notes}
+    if ai_type and ai_norm != "outer_only":
+        notes.append({"key": "brim_type", "value": str(ai_type.get("value") or ""), "reason": "house rule: a brim is outer only"})
+    gap = _fmt_num(R["brimGap"])
+    settings.append({"key": "brim_type", "label": "Brim type (house)", "value": "outer_only", "set": "outer_only",
+                     "why": (ai_type.get("why") if ai_type and ai_norm == "outer_only" and ai_type.get("why") else "house brim: outer only")})
+    settings.append({"key": "brim_object_gap", "label": "Brim gap (house)", "value": gap + " mm", "set": gap, "why": "house brim gap"})
+    return {"settings": settings, "notes": notes}
 
 
 def plan_rows(ps, ai_rows, h):
@@ -830,6 +876,9 @@ def house_line(R) -> str:
                       f"rib length {_fmt_num(R['ribLength'])} mm" if R.get("ribLength") is not None else None,
                       f"tower brim {_fmt_num(R['towerBrim'])} mm" if R.get("towerBrim") is not None else None) if x]
     tower = f" The prime tower's size is set by the shop ({', '.join(pt)}) - do not suggest prime tower size changes." if pt else ""
+    if R.get("brimGap") is not None:
+        tower += (f" A brim, when a part needs one, is always outer only (brim_type outer_only) with a {_fmt_num(R['brimGap'])} mm gap "
+                  "(brim_object_gap) - decide only whether a brim is needed and its width.")
     return ("HOUSE RULES (the shop's own, enforced after you answer - work inside them): " + infill + floor + tower +
             " On flexi or articulated models, support settings stay exactly as the designer set them - do not suggest support changes for those "
             "(supports grow into the joint gaps and fuse them). Supports the designer painted stay on. When an area of a non-flexi model needs "
@@ -843,6 +892,7 @@ def model_system(R) -> str:
         "Recommend the settings a careful operator would set before slicing this specific model for this specific machine and material. Anchor on the current settings: keep what is right, change only what the geometry, the material, or the printer calls for, and say why in a few words. Use Orca's setting keys so a person can find them. Temperatures follow the filament in the slots, not the designer's file.",
         "Do not guess at geometry you were not given; the numbers are the truth, the image is for context (shape, detail, how parts sit). If the project already carries a support or brim choice that the numbers agree with, keep it and say so.",
         "GOAL: the best-looking print at the fastest speed that still looks that good: spend time only where someone will see it, and never slow a whole print down for detail it does not have. Change something only when the model gives you a reason; do not list a setting whose value the project already has.",
+        "SPEEDS are part of every answer, never skipped: check outer_wall_speed, inner_wall_speed, sparse_infill_speed, internal_solid_infill_speed, top_surface_speed and initial_layer_speed (and bridge_speed / overhang speeds when the overhang numbers call for it) against THIS model. Visible detail, small parts and short layers want slower outer walls and top surfaces; large, simple or hidden areas want inner walls, infill and solid infill as fast as the filament allows. The flow limit is speed (mm/s) x line width (mm) x layer height (mm) <= filament_max_volumetric_speed (mm3/s): work it out from the numbers given, stay just under it for hidden features, and say the mm3/s in \"why\" when a speed is set by that limit. Never exceed the printer's max speeds. The current speeds were usually set for another printer or model, so expect to change some; if every speed really is right, say so in the summary.",
         house_line(R),
         "These keys can be applied with one click, so prefer them: " + ", ".join(TUNE) + ". Other Orca keys are allowed but are shown as advice to set by hand.",
         "Write in American English (color, not colour).",
@@ -958,6 +1008,17 @@ def gather(copy_path, plate_index=0, project_name=None):
             "thumb": thumb, "thumb_name": thumb_name, "name": project_name or os.path.basename(copy_path)}
 
 
+def resolve_target(cfg_value, names):
+    """The printer preset Analyze switches to. Not set yet -> the first Snapmaker U1 0.4 preset
+    Orca offers; "" -> none (keep the project's printer); a saved name -> that name if Orca still has it."""
+    names = [str(n) for n in names or []]
+    if cfg_value is None:
+        u1 = [n for n in names if "snapmaker u1" in n.lower()]
+        return next((n for n in u1 if "0.4" in n), u1[0] if u1 else "")
+    v = str(cfg_value)
+    return v if v in names else ""
+
+
 def flexi_for(g, designers, project_name):
     md = (g["facts"] or {}).get("metadata") or {}
     texts = [md.get("Title") or "", project_name or ""] + [o["name"] for o in g["objects"]] + [p.get("name") or "" for p in (g["facts"] or {}).get("parts") or []]
@@ -1039,6 +1100,8 @@ input,select,textarea{font:inherit;color:var(--fg);background:var(--bg);border:1
   <div class="hint" id="keyhint"></div>
   <div class="row" style="margin-top:8px"><button id="test">Test key</button><button class="link" id="clearkey">Remove saved key</button></div>
   <label class="f" for="model">Model</label><select id="model"></select>
+  <label class="f" for="target">Target printer</label><select id="target"></select>
+  <div class="hint">Analyze switches Orca to this printer first, so the answer is for the machine you print on.</div>
   <h2>House rules</h2>
   <div class="hint">Enforced in code after the answer. Leave a field blank to turn that rule off.</div>
   <div class="grid">
@@ -1048,7 +1111,9 @@ input,select,textarea{font:inherit;color:var(--fg);background:var(--bg);border:1
     <div><label class="f" for="primeVolume">Prime volume (mm3)</label><input id="primeVolume" inputmode="decimal"></div>
     <div><label class="f" for="ribLength">Tower rib length (mm)</label><input id="ribLength" inputmode="decimal"></div>
     <div><label class="f" for="towerBrim">Tower brim (mm)</label><input id="towerBrim" inputmode="decimal"></div>
+    <div><label class="f" for="brimGap">Part brim gap (mm)</label><input id="brimGap" inputmode="decimal"></div>
   </div>
+  <div class="hint">With a brim gap set, every brim is outer only with that gap. Blank keeps the project's brim.</div>
   <label class="f" for="flexi">Flexi designers (one per line)</label>
   <textarea id="flexi" rows="3"></textarea>
   <div class="hint">Models by these designers keep their support settings. A model named Flexi or Articulated always does.</div>
@@ -1120,12 +1185,14 @@ function fillCfg(){
   if(cfgFilled) return; cfgFilled=true;
   $('model').innerHTML=c.models.map(m=>'<option value="'+esc(m.id)+'">'+esc(m.label)+'</option>').join(''); $('model').value=c.model;
   $('pattern').innerHTML=c.patterns.map(p=>'<option>'+esc(p)+'</option>').join(''); $('pattern').value=c.house.pattern;
-  for(const k of ['infill','minLayer','primeVolume','ribLength','towerBrim']) $(k).value=c.house[k]==null?'':c.house[k];
+  for(const k of ['infill','minLayer','primeVolume','ribLength','towerBrim','brimGap']) $(k).value=c.house[k]==null?'':c.house[k];
+  $('target').innerHTML='<option value="">Keep the project\'s printer</option>'+c.printers.map(n=>'<option value="'+esc(n)+'">'+esc(n)+'</option>').join(''); $('target').value=c.target||'';
   $('flexi').value=(c.flexi||[]).join('\n');
 }
 orca.onMessage(m=>{
   if(!m) return;
   if(m.type==='state'){ S=m; if(m.fresh) ticked={}; render(); }
+  else if(m.type==='reanalyze'){ send('analyze',{force:!!m.force,switched:true}); }
   else if(m.type==='cfg'){ $('cfgstatus').className='status'+(m.error?' err':''); $('cfgstatus').textContent=m.error||m.message||''; if(m.reset) cfgFilled=false; }
 });
 $('go').onclick=()=>send('analyze',{force:false});
@@ -1133,8 +1200,8 @@ $('again').onclick=()=>send('analyze',{force:true});
 $('gear').onclick=()=>{$('main').hidden=true;$('cfg').hidden=false;$('cfgstatus').textContent='';};
 $('back').onclick=()=>{$('cfg').hidden=true;$('main').hidden=false;};
 $('save').onclick=()=>{
-  const house={}; for(const k of ['infill','minLayer','primeVolume','ribLength','towerBrim']) house[k]=$(k).value.trim(); house.pattern=$('pattern').value;
-  send('save_settings',{key:$('key').value.trim(),model:$('model').value,house:house,flexi:$('flexi').value.split('\n').map(s=>s.trim()).filter(Boolean)});
+  const house={}; for(const k of ['infill','minLayer','primeVolume','ribLength','towerBrim','brimGap']) house[k]=$(k).value.trim(); house.pattern=$('pattern').value;
+  send('save_settings',{key:$('key').value.trim(),model:$('model').value,target:$('target').value,house:house,flexi:$('flexi').value.split('\n').map(s=>s.trim()).filter(Boolean)});
   $('key').value='';
 };
 $('test').onclick=()=>{ send('test',{key:$('key').value.trim(),model:$('model').value}); $('cfgstatus').className='status'; $('cfgstatus').textContent='Testing...'; };
@@ -1233,10 +1300,12 @@ if orca is not None:
             c = self._cfg()
             k, src = self._key(c)
             R = house_conf(c.get("house"))
-            house = {x: (None if R[x] is None else _fmt_num(R[x])) for x in ("minLayer", "primeVolume", "ribLength", "towerBrim")}
+            house = {x: (None if R[x] is None else _fmt_num(R[x])) for x in ("minLayer", "primeVolume", "ribLength", "towerBrim", "brimGap")}
             house["infill"] = None if R["infillPct"] is None else _fmt_num(R["infillPct"])
             house["pattern"] = R["pattern"]
+            names = list(getattr(self, "_printer_names", []) or [])
             return {"key_set": bool(k), "key_tail": k[-4:] if k else None, "key_source": src,
+                    "target": resolve_target(c.get("targetPrinter"), names), "printers": names,
                     "model": c.get("model") if c.get("model") in MODELS else MODEL_DEFAULT,
                     "models": [{"id": i, "label": m["label"]} for i, m in MODELS.items()],
                     "house": house, "patterns": PATTERNS, "flexi": c.get("flexiDesigners") or []}
@@ -1261,6 +1330,7 @@ if orca is not None:
             self._q = q
             self._cancelled = False
             self._state = {"busy": False, "status": "", "error": None, "project": None, "result": None, "applied": None, "ps": None}
+            self._printer_names, self._active_printer = [], None
             self._storage = orca.host.plugin.storage()
             self._work = os.path.join(self._storage, "work")
             os.makedirs(self._work, exist_ok=True)
@@ -1297,11 +1367,13 @@ if orca is not None:
         def _on_message(self, msg):
             msg = dict(msg) if isinstance(msg, dict) else {}
             cmd = msg.get("cmd")
+            if cmd in ("hello", "analyze"):
+                self._read_printers()
             if cmd == "hello":
                 self._push()
                 return
             if cmd == "analyze":
-                if self._state["busy"]:
+                if self._state["busy"] and not msg.get("switched"):
                     return
                 try:
                     plater = orca.host.plater()
@@ -1313,6 +1385,15 @@ if orca is not None:
                     path = plater.project_path()
                     name = os.path.splitext(os.path.basename(path))[0] if path else "Untitled project"
                     plate_index = model.current_plate_index()
+                    # Switch to the target printer first (on the worker: Orca's normal preset flow can
+                    # ask about unsaved changes). The worker asks the page to send analyze again,
+                    # because the copy has to be written here, on the UI thread, after the switch.
+                    target = resolve_target(self._cfg().get("targetPrinter"), self._printer_names)
+                    if target and self._active_printer != target and not msg.get("switched"):
+                        self._state.update(busy=True, error=None, status="Switching the printer to " + target, applied=None)
+                        self._push()
+                        self._q.put({"cmd": "switch_printer", "target": target, "force": bool(msg.get("force"))})
+                        return
                     self._state.update(busy=True, error=None, status="Reading the plate", applied=None)
                     self._push()
                     copy = os.path.join(self._work, "plate-copy.3mf")
@@ -1325,9 +1406,40 @@ if orca is not None:
             if self._q is not None:
                 self._q.put(msg)
 
+        def _read_printers(self):
+            try:
+                b = orca.host.preset_bundle()
+                self._printer_names = [n for n in b.printers.preset_names() if n]
+                self._active_printer = b.printers.selected_preset_name()
+            except Exception:
+                self._printer_names = getattr(self, "_printer_names", [])
+                self._active_printer = getattr(self, "_active_printer", None)
+
+        def _switch_printer(self, msg):
+            st = self._state
+            try:
+                tx = orca.host.preset.printer.begin_update(msg["target"])  # selects it through Orca's normal flow
+                try:
+                    tx.commit()  # nothing staged; the selection is what we wanted
+                except (ValueError, RuntimeError):
+                    pass
+            except RuntimeError as e:
+                st.update(busy=False, status="", error=f"Printer not switched ({e}). Pick the printer in Orca, or clear Target printer in Settings.")
+                self._push()
+                return
+            except ValueError as e:
+                st.update(busy=False, status="", error=f"Orca does not offer {msg['target']} here ({e}). Check Target printer in Settings.")
+                self._push()
+                return
+            st.update(status="Switched to " + msg["target"] + ". Reading the plate")
+            self._push()
+            self._post(type="reanalyze", force=msg.get("force", False))
+
         def _handle(self, msg):
             cmd = msg.get("cmd")
-            if cmd == "analyze":
+            if cmd == "switch_printer":
+                self._switch_printer(msg)
+            elif cmd == "analyze":
                 self._analyze(msg)
             elif cmd == "apply":
                 self._apply(msg)
@@ -1425,8 +1537,10 @@ if orca is not None:
             if msg.get("model") in MODELS:
                 c["model"] = msg["model"]
             h = msg.get("house") if isinstance(msg.get("house"), dict) else {}
-            c["house"] = {x: (str(h.get(x)).strip() if h.get(x) is not None else "") for x in ("infill", "minLayer", "primeVolume", "ribLength", "towerBrim", "pattern")}
+            c["house"] = {x: (str(h.get(x)).strip() if h.get(x) is not None else "") for x in ("infill", "minLayer", "primeVolume", "ribLength", "towerBrim", "brimGap", "pattern")}
             c["flexiDesigners"] = [str(x)[:80] for x in (msg.get("flexi") or [])][:100]
+            if "target" in msg:
+                c["targetPrinter"] = str(msg.get("target") or "")
             ok = self.save_config(json.dumps(c))
             self._post(type="cfg", message="Saved." if ok else "", error=None if ok else "Orca could not save the settings.", reset=True)
             self._push()
