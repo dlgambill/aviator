@@ -162,3 +162,8 @@ def test_resolve_target_printer():
     assert A.resolve_target("Snapmaker U1 (0.2 nozzle)", names) == "Snapmaker U1 (0.2 nozzle)"
     assert A.resolve_target("Gone printer", names) == ""
     assert A.resolve_target(None, ["Bambu Lab P2S 0.4 nozzle"]) == ""
+
+
+def test_brim_gap_matching_shop_is_quiet():
+    plan = A.plan_rows(dict(PS, brim_type="auto_brim"), [{"key": "brim_object_gap", "value": "0.2 mm", "set": "0.2"}], {"rules": A.house_conf({})})
+    assert not [r for r in plan if r["key"] == "brim_object_gap" and r["status"] == "blocked"]

@@ -804,6 +804,8 @@ def brim_rules(ps, R, res):
     settings, notes, ai_type = [], res["notes"], None
     for row in res["settings"]:
         if row.get("key") == "brim_object_gap":
+            if normalize("brim_object_gap", _val_of(row)).get("value") == _fmt_num(R["brimGap"]):
+                continue  # the AI already asked for the shop's gap: nothing to report
             notes.append({"key": "brim_object_gap", "value": str(row.get("value") or ""), "reason": f"house rule: the brim gap is the shop's ({_fmt_num(R['brimGap'])} mm)"})
             continue
         if row.get("key") == "brim_type":
