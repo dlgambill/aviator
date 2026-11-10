@@ -194,8 +194,8 @@ def test_convert_keeps_colors(tmp_path):
     if not os.path.exists(src):
         return
     tpl = _fake_template(tmp_path)
-    out = str(tmp_path / A.converted_name("dumpling", "Snapmaker U1"))
-    assert out.endswith("dumpling (U1).3mf")
+    out = str(tmp_path / A.converted_name("Snapmaker U1"))
+    assert out.endswith("Converted to U1.3mf")
     names = ["0.20mm Standard @Snapmaker U1 (0.4 nozzle)", "0.16mm Optimal @Snapmaker U1 (0.4 nozzle)"]
     rep = A.convert_project(src, tpl, out, names)
     assert rep["printer"] == {"from": "Bambu Lab P2S", "to": "Snapmaker U1"} and not rep["already"]
@@ -226,4 +226,4 @@ def test_resolve_process_and_names():
     assert A.resolve_process("Odd", ["0.20mm Standard @Snapmaker U1 (0.4 nozzle)"], "Snapmaker U1 (0.4 nozzle)")["id"].startswith("0.20mm Standard")
     assert A.template_name("Snapmaker U1 (0.4 nozzle)") == "printer-template-snapmaker-u1-0-4-nozzle.3mf"
     assert not any(w in A.template_name("Snapmaker U1 (0.4 nozzle)") for w in ("conf", "cert", "secret"))
-    assert A.converted_name('a/b:c', "Bambu Lab X1") == "a_b_c (Bambu Lab X1).3mf"
+    assert A.converted_name("Bambu Lab X1") == "Converted to Bambu Lab X1.3mf"

@@ -1218,9 +1218,11 @@ def template_name(target):
     return "printer-template-" + (re.sub(r"[^a-z0-9]+", "-", str(target).lower()).strip("-") or "target") + ".3mf"
 
 
-def converted_name(project_name, target_model):
+def converted_name(target_model):
+    """One fixed file per target printer. Orca grants a plugin's launch command verbatim, so a fixed
+    path means the "open this file" prompt is answered once, not once per model."""
     short = re.sub(r"^Snapmaker\s+", "", str(target_model or "converted")).strip() or "converted"
-    return re.sub(r'[<>:"/\\|?*]+', "_", f"{project_name} ({short}).3mf")
+    return re.sub(r'[<>:"/\\|?*]+', "_", f"Converted to {short}.3mf")
 
 
 def orca_exe():
@@ -1390,7 +1392,7 @@ function convNote(){
   let t='Converted a copy from '+esc(c.printer.from)+' to '+esc(c.printer.to)+(c.colors&&c.colors.length?', keeping the project\'s '+c.colors.length+' slot colors':'')+'.';
   if(c.mismatched&&c.mismatched.length) t+=' Filament type changed: '+c.mismatched.map(x=>'slot '+x.slot+' '+esc(x.was)+' to '+esc(x.now)).join(', ')+'.';
   if(c.over) t+=' The project used '+c.over+' colors; only the first '+c.slots+' fit.';
-  return '<div class="note">'+t+' It opened as a new project; use Save As to keep it with your models.</div>';
+  return '<div class="note">'+t+' It opens as Converted to '+esc(c.printer.to.replace(/^Snapmaker\s+/,''))+'; use Save As to keep it with your models (the next conversion reuses that file).</div>';
 }
 function tick(){ if(S&&S.busy){ $('status').textContent=(S.status||'Working')+' '+Math.round((Date.now()-t0)/1000)+' s'; } }
 function render(){
@@ -1418,6 +1420,7 @@ function fillCfg(){
 orca.onMessage(m=>{
   if(!m) return;
   if(m.type==='state'){ S=m; if(m.fresh) ticked={}; render(); }
+  else if(m.type==='open_copy'){ send('open_copy'); }
   else if(m.type==='reanalyze'){ send('analyze',{force:!!m.force,switched:true,capture:!!m.capture,original:m.original||null,name:m.name||null}); }
   else if(m.type==='cfg'){ $('cfgstatus').className='status'+(m.error?' err':''); $('cfgstatus').textContent=m.error||m.message||''; if(m.reset) cfgFilled=false; }
 });
@@ -1603,6 +1606,19 @@ if orca is not None:
             if cmd == "hello":
                 self._push()
                 return
+            if cmd == "open_copy":
+                out = self._pending_open
+                if not out:
+                    return
+                try:
+                    import subprocess
+                    # --single-instance hands the file to this running Orca instead of a new window.
+                    subprocess.Popen([orca_exe(), "--single-instance", out], close_fds=True)
+                except Exception as e:
+                    self._pending_open = None
+                    self._state.update(busy=False, status="", error=f"Converted, but could not open it ({e}). Open it with File > Open: {out}")
+                    self._push()
+                return
             if cmd == "analyze":
                 if self._state["busy"] and not msg.get("switched"):
                     return
@@ -1688,7 +1704,7 @@ if orca is not None:
             os.makedirs(out_dir, exist_ok=True)
             try:
                 model_name = project_printer(msg["tpl"])[0]
-                out = os.path.join(out_dir, converted_name(msg.get("name") or "project", model_name))
+                out = os.path.join(out_dir, converted_name(model_name))
                 rep = convert_project(msg["src"], msg["tpl"], out, getattr(self, "_process_names", None))
             except Exception as e:
                 st.update(busy=False, status="", error=f"Could not convert the project: {e}")
@@ -1706,14 +1722,9 @@ if orca is not None:
             st["status"] = f"Opening the {rep['printer']['to']} copy with the project's colors"
             self._push()
             self._pending_open = out
-            try:
-                import subprocess
-                # --single-instance hands the file to this running Orca instead of a new window.
-                subprocess.Popen([orca_exe(), "--single-instance", out], close_fds=True)
-            except Exception as e:
-                self._pending_open = None
-                st.update(busy=False, status="", error=f"Converted, but could not open it ({e}). Open it with File > Open: {out}")
-                self._push()
+            # Opening happens on the UI thread (Orca asks there, once, and the answer counts at once;
+            # from this worker the first launch would be refused while the question is still open).
+            self._post(type="open_copy")
 
         def on_lifecycle_event(self, event, ctx):
             # The converted copy finished loading: analyze it (it is on the target printer now).
