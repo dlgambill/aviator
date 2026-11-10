@@ -733,7 +733,10 @@ def house_rules(ps, settings, h):
             continue
         if key in INFILL_KEYS and R.get("infillPct") is not None:
             if not structural:
-                note(row, f"infill is {R['infill']} {R['pattern']} unless the part is structural")
+                # Saying nothing beats a "blocked" row when the AI already asked for the house value.
+                house_val = R["infill"] if key == "sparse_infill_density" else R["pattern"]
+                if _val_of(row).strip().lower().rstrip("%") != house_val.lower().rstrip("%"):
+                    note(row, f"infill is {R['infill']} {R['pattern']} unless the part is structural")
                 continue
             if key == "sparse_infill_density":
                 density = row
@@ -1084,7 +1087,7 @@ function renderResult(){
   }
   h+='</table>';
   const n=applyRows.filter(x=>ticked[x.key]).length;
-  h+='<div class="row" style="margin-top:10px"><button class="primary" id="apply"'+(n&&!S.busy?'':' disabled')+'>Apply '+n+' to presets</button></div>';
+  if(applyRows.length) h+='<div class="row" style="margin-top:10px"><button class="primary" id="apply"'+(n&&!S.busy?'':' disabled')+'>Apply '+n+' to presets</button></div>';
   if(S.applied){
     const a=S.applied;
     h+='<div class="note'+(a.failed.length?' err':'')+'">'+(a.applied.length?'Applied '+a.applied.length+': '+a.applied.map(x=>esc(x.key)+' = '+esc(x.to)).join(', ')+'. They are unsaved preset edits - save the preset in Orca to keep them.':'')+
@@ -1405,7 +1408,7 @@ if orca is not None:
             self._push()
             rep = apply_to_presets(rows, st["ps"] or {})
             for r in st["result"]["rows"]:
-                if any(a["key"] == r["key"] for a in rep["applied"]):
+                if r["status"] == "apply" and any(a["key"] == r["key"] for a in rep["applied"]):
                     r.update(status="same", reason="applied")
             st.update(busy=False, applied=rep, status="")
             self._push()
