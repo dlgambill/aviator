@@ -6,10 +6,10 @@ It's the same idea as U1 Print Hub's "AI suggest" button, moved into the slicer 
 
 ## What it does
 
-1. **Analyze plate** saves a copy of your open project (unsaved changes included) into the plugin's own folder. Your project file is never touched.
+1. **Analyze plate** first switches Orca to your target printer (the Snapmaker U1 0.4 by default; change it in Settings), then saves a copy of your open project (unsaved changes included) into the plugin's own folder. Your project file is never touched.
 2. It measures the plate: size, the tallest part against its base, how much of the surface overhangs, floating undersides, bed contact, painted colors and painted supports.
 3. It sends a short summary of that, the plate picture Orca renders, your current settings and the filament in each slot to Claude using your own API key. The model file itself is never sent.
-4. You get back a settings sheet with a reason for each change, plus anything to watch for and orientation tips.
+4. You get back a settings sheet with a reason for each change, plus anything to watch for and orientation tips. Speeds are always reviewed against the model and the filament's flow limit.
 5. Tick the rows you want and click **Apply**. They go into your active process and filament presets as normal unsaved edits, so you can see them, revert them, or save the preset.
 
 ## House rules
@@ -20,6 +20,7 @@ These are enforced in code, not just requested in the prompt. Change them or tur
 - Layer height never goes below 0.16 mm.
 - Flexi and articulated models keep the designer's support settings. A model with Flexi or Articulated in its name counts, and so does any designer on your flexi list.
 - Supports the designer painted stay on.
+- A brim, when a part gets one, is outer only with a 0.2 mm gap from the part. The AI still decides whether a part needs a brim and how wide.
 - Prime tower size (optional): set your own prime volume, rib length and tower brim.
 
 Only a whitelist of settings can be applied, and every value has to pass a range check. Anything else the AI suggests is shown as advice for you to set by hand.

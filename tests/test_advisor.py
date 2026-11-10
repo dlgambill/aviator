@@ -125,3 +125,40 @@ def test_house_value_from_ai_is_not_a_blocked_row():
     rows = [{"key": "sparse_infill_density", "value": "12%", "set": "12%"}, {"key": "sparse_infill_pattern", "value": "Gyroid", "set": "gyroid"}]
     plan = A.plan_rows(PS, rows, {"rules": A.house_conf({})})
     assert not [r for r in plan if r["status"] == "blocked"]
+
+
+def _set(plan, key):
+    return next((r.get("set") for r in plan if r["key"] == key and r["status"] in ("apply", "same")), None)
+
+
+def test_brim_outer_only_with_gap():
+    R = A.house_conf({})                                        # plugin default: on, 0.2 mm
+    assert R["brimGap"] == 0.2 and A.house_conf({"brimGap": ""})["brimGap"] is None and A.house_conf({"brimGap": "5"})["brimGap"] == 0.2
+    ps = dict(PS, brim_type="no_brim")
+    rows = [{"key": "brim_type", "value": "Mouse ears", "set": "brim_ears"}, {"key": "brim_width", "value": "6", "set": "6"},
+            {"key": "brim_object_gap", "value": "0.1", "set": "0.1"}]
+    plan = A.plan_rows(ps, rows, {"rules": R})
+    assert _set(plan, "brim_type") == "outer_only" and _set(plan, "brim_object_gap") == "0.2" and _set(plan, "brim_width") == "6"
+    assert any(r["key"] == "brim_type" and r["status"] == "blocked" and "outer only" in r["reason"] for r in plan)
+    plan = A.plan_rows(dict(PS, brim_type="auto_brim"), [], {"rules": R})          # the project's own auto brim
+    assert _set(plan, "brim_type") == "outer_only" and _set(plan, "brim_object_gap") == "0.2"
+    plan = A.plan_rows(dict(PS, brim_type="auto_brim"), [{"key": "brim_type", "value": "none", "set": "no_brim"}], {"rules": R})
+    assert _set(plan, "brim_type") == "no_brim" and _set(plan, "brim_object_gap") is None
+    plan = A.plan_rows(dict(PS, brim_type="no_brim"), [], {"rules": R})
+    assert not [r for r in plan if "brim" in r["key"]]
+    assert "outer only" in A.model_system(R) and "mm gap" not in A.model_system(A.house_conf({"brimGap": ""}))
+
+
+def test_prompt_demands_speed_review():
+    sysp = A.model_system(A.house_conf({}))
+    assert "SPEEDS are part of every answer" in sysp and "filament_max_volumetric_speed" in sysp
+    assert "top_surface_speed" in A.TUNE and "filament_max_volumetric_speed" in A.PROJECT_KEYS
+
+
+def test_resolve_target_printer():
+    names = ["Bambu Lab P2S 0.4 nozzle", "Snapmaker U1 (0.2 nozzle)", "Snapmaker U1 (0.4 nozzle)"]
+    assert A.resolve_target(None, names) == "Snapmaker U1 (0.4 nozzle)"   # not set yet: the U1 0.4
+    assert A.resolve_target("", names) == ""                              # cleared: keep the project's printer
+    assert A.resolve_target("Snapmaker U1 (0.2 nozzle)", names) == "Snapmaker U1 (0.2 nozzle)"
+    assert A.resolve_target("Gone printer", names) == ""
+    assert A.resolve_target(None, ["Bambu Lab P2S 0.4 nozzle"]) == ""
