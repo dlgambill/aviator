@@ -6,7 +6,7 @@
 # name = "AI Settings Advisor"
 # description = "Measures the plate you are about to slice, asks Claude which settings it needs, and applies the ones you tick to your presets."
 # author = "Conduit Lab"
-# version = "0.3.0"
+# version = "0.3.1"
 # ///
 """AI Settings Advisor - an OrcaSlicer 2.5 plugin.
 
@@ -59,7 +59,7 @@ try:
 except ImportError:  # imported by the offline tests
     orca = None
 
-PLUGIN_VERSION = "0.3.0"
+PLUGIN_VERSION = "0.3.1"
 PROMPT_VERSION = "advisor-plugin 0.2"
 
 API_DEFAULT = "https://api.anthropic.com"
@@ -523,6 +523,11 @@ def model_brief_lines(name, facts, objects, ps, plate, flexi=None) -> list:
         L.append("OBJECTS (name, filament slot): " + "; ".join(f"{o['name']}{' (' + str(o['extruder']) + ')' if o.get('extruder') else ''}" for o in objects[:16]) + ("; ..." if len(objects) > 16 else ""))
     L.extend(printer_lines(ps))
     L.extend(filament_lines(ps, {o["extruder"] for o in objects or [] if o.get("extruder")}))
+    heads, nfil = len(as_list(ps.get("nozzle_diameter"))), len(as_list(ps.get("filament_settings_id")))
+    if heads > 1 and nfil > heads:
+        L.append(f"NOTE: {nfil} filament slots on a {heads}-head printer - the person has not yet decided how to fit them "
+                 "(merge colors, reassign parts, or print with filament swaps). Say in \"watch\" which colors look closest "
+                 "or least visible and could share a head.")
     L.append("CURRENT SETTINGS IN ORCA (active presets plus any project overrides - what it would slice with now):")
     pl = project_lines(ps)
     L.extend(pl if pl else ["  (no project settings in the copy)"])
@@ -1128,7 +1133,49 @@ def project_printer(path):
     return str(ps.get("printer_model") or ""), str(ps.get("printer_settings_id") or "")
 
 
-def convert_project(src_path, tpl_path, out_path, process_names=None):
+# Filament options that are not named filament_* (a fallback for when Orca's own list of a
+# filament preset's keys is not at hand, e.g. in the offline tests).
+FILAMENT_EXTRA_KEYS = set("""
+nozzle_temperature nozzle_temperature_initial_layer nozzle_temperature_range_low nozzle_temperature_range_high
+cool_plate_temp cool_plate_temp_initial_layer eng_plate_temp eng_plate_temp_initial_layer hot_plate_temp
+hot_plate_temp_initial_layer textured_plate_temp textured_plate_temp_initial_layer supertack_plate_temp
+supertack_plate_temp_initial_layer textured_cool_plate_temp textured_cool_plate_temp_initial_layer
+fan_min_speed fan_max_speed fan_cooling_layer_time slow_down_layer_time slow_down_min_speed
+slow_down_for_layer_cooling close_fan_the_first_x_layers full_fan_speed_layer overhang_fan_speed
+overhang_fan_threshold enable_overhang_bridge_fan additional_cooling_fan_speed reduce_fan_stop_start_freq
+dont_slow_down_outer_wall default_filament_colour temperature_vitrification required_nozzle_HRC
+chamber_temperature activate_chamber_temp_control enable_pressure_advance pressure_advance
+adaptive_pressure_advance adaptive_pressure_advance_bridges adaptive_pressure_advance_model
+adaptive_pressure_advance_overhangs activate_air_filtration during_print_exhaust_fan_speed
+complete_print_exhaust_fan_speed""".split())
+
+
+def _grow_slots(out, keys, F, V, n):
+    """Grow every per-filament array from F slots to n (repeat the last slot). Arrays that hold one
+    entry per filament AND per nozzle variant (F*V long) grow by whole V-blocks. Printer arrays (one
+    per tool head) are never touched, which is why the filament key list matters: on a 4-head printer
+    with 4 slots a head array and a slot array are the same length."""
+    grown = []
+    for k in sorted(keys):
+        v = out.get(k)
+        if not isinstance(v, list) or not v:
+            continue
+        if len(v) == F:
+            out[k] = v + [v[-1]] * (n - F)
+        elif V > 1 and len(v) == F * V:
+            out[k] = v + v[-V:] * (n - F)
+        else:
+            continue
+        grown.append(k)
+    if "filament_self_index" in out and isinstance(out["filament_self_index"], list):
+        out["filament_self_index"] = [str(i + 1) for i in range(n) for _ in range(max(V, 1))]
+    # Purge volumes are sized to the slot count; Orca builds new ones for the larger set.
+    for k in ("flush_volumes_matrix", "flush_volumes_vector"):
+        out.pop(k, None)
+    return grown
+
+
+def convert_project(src_path, tpl_path, out_path, process_names=None, filament_keys=None):
     """Write a copy of src converted to the template's printer. Returns a report dict."""
     with zipfile.ZipFile(src_path) as src, zipfile.ZipFile(tpl_path) as tpl:
         sp, tp0 = _read_ps(src, "the project"), _read_ps(tpl, "the printer template")
@@ -1138,11 +1185,23 @@ def convert_project(src_path, tpl_path, out_path, process_names=None):
         frm = str(sp.get("printer_model") or sp.get("printer_settings_id") or "unknown printer")
         if str(sp.get("printer_model") or "") == target:
             return {"already": True, "printer": {"from": frm, "to": target}}
-        slots = max(len(as_list(tp0.get("nozzle_diameter"))), len(as_list(tp0.get("filament_settings_id"))), 1)
+        heads = max(len(as_list(tp0.get("nozzle_diameter"))), 1)
+        slots = max(heads, len(as_list(tp0.get("filament_settings_id"))), 1)
         tp = json.loads(json.dumps(tp0))
         for k, v in list(tp.items()):  # every filament array covers every slot (repeat the last)
             if k.startswith("filament_") and isinstance(v, list) and 0 < len(v) < slots:
                 tp[k] = v + [v[-1]] * (slots - len(v))
+        # Every color the project uses comes across, even past the printer's tool heads: the person
+        # decides in Orca how to fit them (merge colors, reassign, or print with filament swaps).
+        colors = [c.strip() for c in as_list(sp.get("filament_colour")) if c.strip()]
+        if len(colors) > slots:
+            F = slots
+            fv = as_list(tp.get("filament_extruder_variant"))
+            V = len(fv) // F if fv and len(fv) % F == 0 else 1
+            keys = (set(filament_keys or ()) | FILAMENT_EXTRA_KEYS | {k for k in tp if k.startswith("filament_")}) \
+                - {"compatible_printers", "compatible_prints", "inherits", "filament_map_2"}
+            _grow_slots(tp, keys, F, V, len(colors))
+            slots = len(colors)
         out = dict(tp)
         carried, skipped = [], []
         for k in sp:
@@ -1162,9 +1221,8 @@ def convert_project(src_path, tpl_path, out_path, process_names=None):
                     out[k] = "0"
             except ValueError:
                 pass
-        colors = [c.strip() for c in as_list(sp.get("filament_colour")) if c.strip()]
         types = [t.strip() for t in as_list(sp.get("filament_type"))]
-        over = len(colors) if len(colors) > slots else 0
+        over = len(colors) if len(colors) > heads else 0
         if colors:
             c = colors[:slots]
             out["filament_colour"] = c + [c[-1]] * (slots - len(c))
@@ -1210,7 +1268,7 @@ def convert_project(src_path, tpl_path, out_path, process_names=None):
                 dst.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED)
     return {"already": False, "printer": {"from": frm, "to": target}, "process": proc, "carried": sorted(carried),
             "skipped": sorted(skipped), "colors": out.get("filament_colour") if colors else [], "mismatched": mismatched,
-            "over": over, "remapped": remapped, "notes": notes, "changed": changed, "slots": slots}
+            "over": over, "heads": heads, "remapped": remapped, "notes": notes, "changed": changed, "slots": slots}
 
 
 def template_name(target):
@@ -1391,7 +1449,7 @@ function convNote(){
   const c=S&&S.convert; if(!c||c.already) return '';
   let t='Converted a copy from '+esc(c.printer.from)+' to '+esc(c.printer.to)+(c.colors&&c.colors.length?', keeping the project\'s '+c.colors.length+' slot colors':'')+'.';
   if(c.mismatched&&c.mismatched.length) t+=' Filament type changed: '+c.mismatched.map(x=>'slot '+x.slot+' '+esc(x.was)+' to '+esc(x.now)).join(', ')+'.';
-  if(c.over) t+=' The project used '+c.over+' colors; only the first '+c.slots+' fit.';
+  if(c.over) t+=' <b>It uses '+c.over+' colors and the printer has '+c.heads+' heads.</b> All '+c.over+' came across - in Orca, merge colors that can share a head, reassign parts, or keep them all and print with filament swaps.';
   return '<div class="note">'+t+' It opens as Converted to '+esc(c.printer.to.replace(/^Snapmaker\s+/,''))+'; use Save As to keep it with your models (the next conversion reuses that file).</div>';
 }
 function tick(){ if(S&&S.busy){ $('status').textContent=(S.status||'Working')+' '+Math.round((Date.now()-t0)/1000)+' s'; } }
@@ -1673,6 +1731,10 @@ if orca is not None:
                 self._printer_names = [n for n in b.printers.preset_names() if n]
                 self._active_printer = b.printers.selected_preset_name()
                 self._process_names = [n for n in b.prints.preset_names() if n]
+                fp = b.current_filament_presets()
+                first = next((x for x in fp if x is not None), None)
+                if first is not None:
+                    self._filament_keys = list(first.config_keys())
             except Exception:
                 self._printer_names = getattr(self, "_printer_names", [])
                 self._active_printer = getattr(self, "_active_printer", None)
@@ -1705,7 +1767,8 @@ if orca is not None:
             try:
                 model_name = project_printer(msg["tpl"])[0]
                 out = os.path.join(out_dir, converted_name(model_name))
-                rep = convert_project(msg["src"], msg["tpl"], out, getattr(self, "_process_names", None))
+                rep = convert_project(msg["src"], msg["tpl"], out, getattr(self, "_process_names", None),
+                                      getattr(self, "_filament_keys", None))
             except Exception as e:
                 st.update(busy=False, status="", error=f"Could not convert the project: {e}")
                 self._push()

@@ -1,5 +1,5 @@
 """Offline tests: run with  python3 -m pytest tests  (no Orca needed)."""
-import json, os, sys, types
+import json, os, re, sys, types
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import ai_settings_advisor as A
 
@@ -227,3 +227,48 @@ def test_resolve_process_and_names():
     assert A.template_name("Snapmaker U1 (0.4 nozzle)") == "printer-template-snapmaker-u1-0-4-nozzle.3mf"
     assert not any(w in A.template_name("Snapmaker U1 (0.4 nozzle)") for w in ("conf", "cert", "secret"))
     assert A.converted_name("Bambu Lab X1") == "Converted to Bambu Lab X1.3mf"
+
+
+def _seven_color_source(tmp_path):
+    """The dumpling as a 7-color project (one object moved to slot 7)."""
+    import zipfile as Z
+    src = os.path.join(DATA, "dumpling.3mf")
+    out = tmp_path / "seven.3mf"
+    cols = ["#B06A00", "#000000", "#FFFFFF", "#D3C5A3", "#FF0000", "#00FF00", "#0000FF"]
+    with Z.ZipFile(src) as zin, Z.ZipFile(out, "w", Z.ZIP_DEFLATED) as zout:
+        for i in zin.infolist():
+            data = zin.read(i)
+            if i.filename == "Metadata/project_settings.config":
+                ps = json.loads(data)
+                ps.update(filament_colour=cols, filament_type=["PLA"] * 6 + ["PETG"], filament_settings_id=["Generic PLA @BBL P2S"] * 7)
+                data = json.dumps(ps).encode()
+            if i.filename == "Metadata/model_settings.config":
+                data = re.sub(rb'(<metadata key="extruder" value=")\d+(")', rb"\g<1>7\2", data, count=1)
+            zout.writestr(i, data)
+    return str(out), cols
+
+
+def test_convert_keeps_every_color_past_the_heads(tmp_path):
+    import re as _re  # noqa
+    tpl = os.path.join(DATA, "u1-template-orca25.3mf")
+    if not os.path.exists(tpl) or not os.path.exists(os.path.join(DATA, "dumpling.3mf")):
+        return
+    src, cols = _seven_color_source(tmp_path)
+    out = str(tmp_path / "conv.3mf")
+    rep = A.convert_project(src, tpl, out)
+    assert rep["over"] == 7 and rep["heads"] == 4 and rep["slots"] == 7 and rep["remapped"] == 0
+    assert rep["mismatched"] == [{"slot": 7, "was": "PETG", "now": "PLA"}]
+    import zipfile as Z
+    tp = json.loads(Z.ZipFile(tpl).read("Metadata/project_settings.config"))
+    op = json.loads(Z.ZipFile(out).read("Metadata/project_settings.config"))
+    assert op["filament_colour"] == cols                                         # all seven, in order
+    assert len(op["filament_settings_id"]) == 7 and len(op["filament_type"]) == 7
+    assert op["nozzle_temperature"][:8] == tp["nozzle_temperature"] and len(op["nozzle_temperature"]) == 14  # filament x variant
+    assert op["filament_self_index"] == [str(i) for i in range(1, 8) for _ in range(2)]
+    assert op["nozzle_diameter"] == tp["nozzle_diameter"] and op["extruder_colour"] == tp["extruder_colour"]  # head arrays untouched
+    assert "flush_volumes_matrix" not in op
+    assert len(op["different_settings_to_system"]) == 9                          # process + 7 slots + printer
+    ms = Z.ZipFile(out).read("Metadata/model_settings.config").decode()
+    assert 'key="extruder" value="7"' in ms                                      # the part on slot 7 stays there
+    lines = "\n".join(A.model_brief_lines("conv", {"ok": False}, [], op, {"n": 1, "of": 1}))
+    assert "7 filament slots on a 4-head printer" in lines
