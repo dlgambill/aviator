@@ -119,3 +119,9 @@ def test_apply_with_fake_presets():
         assert [a["key"] for a in rep["applied"]] == ["brim_type"] and rep["failed"][0]["key"] == "brim_width"
     finally:
         A.orca = None
+
+
+def test_house_value_from_ai_is_not_a_blocked_row():
+    rows = [{"key": "sparse_infill_density", "value": "12%", "set": "12%"}, {"key": "sparse_infill_pattern", "value": "Gyroid", "set": "gyroid"}]
+    plan = A.plan_rows(PS, rows, {"rules": A.house_conf({})})
+    assert not [r for r in plan if r["status"] == "blocked"]
