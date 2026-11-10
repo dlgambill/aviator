@@ -1046,7 +1046,8 @@ PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><style>
   --bg:var(--orca-bg,#fbfbfa);--soft:rgba(127,127,127,.09);--accent:#0f8b7d;--accent-fg:#fff;
   --go:#1a7f37;--warn:#b26a00;--stop:#c0362c;--r:6px;--s1:4px;--s2:8px;--s3:12px;--s4:16px}
 *{box-sizing:border-box}
-body{margin:0;padding:var(--s3);font:13px/1.45 var(--orca-font,system-ui,-apple-system,"Segoe UI",sans-serif);color:var(--fg);background:var(--bg)}
+html,body{height:100%}
+body{margin:0;overflow-y:auto;padding:var(--s3);font:13px/1.45 var(--orca-font,system-ui,-apple-system,"Segoe UI",sans-serif);color:var(--fg);background:var(--bg)}
 h1{font-size:15px;font-weight:600;margin:0}
 .top{display:flex;align-items:center;gap:var(--s2);margin-bottom:var(--s1)}
 .top .sp{flex:1}
@@ -1197,8 +1198,9 @@ orca.onMessage(m=>{
 });
 $('go').onclick=()=>send('analyze',{force:false});
 $('again').onclick=()=>send('analyze',{force:true});
-$('gear').onclick=()=>{$('main').hidden=true;$('cfg').hidden=false;$('cfgstatus').textContent='';};
-$('back').onclick=()=>{$('cfg').hidden=true;$('main').hidden=false;};
+function showCfg(on){ $('main').hidden=on; $('cfg').hidden=!on; $('gear').textContent=on?'Done':'Settings'; $('cfgstatus').textContent=''; window.scrollTo(0,0); }
+$('gear').onclick=()=>showCfg($('cfg').hidden);
+$('back').onclick=()=>showCfg(false);
 $('save').onclick=()=>{
   const house={}; for(const k of ['infill','minLayer','primeVolume','ribLength','towerBrim','brimGap']) house[k]=$(k).value.trim(); house.pattern=$('pattern').value;
   send('save_settings',{key:$('key').value.trim(),model:$('model').value,target:$('target').value,house:house,flexi:$('flexi').value.split('\n').map(s=>s.trim()).filter(Boolean)});
