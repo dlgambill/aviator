@@ -1,0 +1,1448 @@
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["numpy"]
+#
+# [tool.orcaslicer.plugin]
+# name = "AI Settings Advisor"
+# description = "Measures the plate you are about to slice, asks Claude which settings it needs, and applies the ones you tick to your presets."
+# author = "Conduit Lab"
+# version = "0.1.0"
+# ///
+"""AI Settings Advisor - an OrcaSlicer 2.5 plugin.
+
+A port of U1 Print Hub's 3MF settings suggester (modules/advisor.js, mesh3mf.js
+and the house rules in tuning.js) that runs inside the slicer instead of the Hub:
+
+  1. "Analyze plate" writes a copy of the open project (unsaved edits included)
+     to this plugin's own folder. The original project is never touched.
+  2. The copy is measured: plate size, tallest part against its base, how much
+     surface overhangs, floating undersides, bed contact, painted colors,
+     painted supports, solid volume. The plate render Orca saves in the copy is
+     sent too, so the model can see the shape.
+  3. That brief, plus the settings Orca would slice with right now and the
+     filament in each slot, goes to Claude with your own API key. Nothing is
+     sent until you press the button, and never the mesh itself.
+  4. The answer comes back as a settings sheet. House rules (infill, minimum
+     layer height, flexi supports, painted supports, prime tower) are enforced
+     here in code, and every value is checked against a whitelist of keys and
+     ranges before it can be applied.
+  5. "Apply" writes the ticked rows into the active process / filament presets
+     through Orca's normal setting-change path. They stay unsaved edits until
+     you save the preset, so every change is visible and revertible in Orca.
+
+Threading: the Script worker (execute) owns the panel, the HTTP call and the
+preset edits. on_message runs on the UI thread and only does what must happen
+there (export the project copy, read the project path) before handing work to
+the worker through a queue.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import queue
+import re
+import time
+import urllib.error
+import urllib.request
+import zipfile
+
+try:
+    import numpy as np
+except ImportError:  # the facts fall back to "not measured"; nothing else needs numpy
+    np = None
+
+try:
+    import orca
+except ImportError:  # imported by the offline tests
+    orca = None
+
+PLUGIN_VERSION = "0.1.0"
+PROMPT_VERSION = "advisor-plugin 0.1"
+
+API_DEFAULT = "https://api.anthropic.com"
+API_VERSION = "2023-06-01"
+TIMEOUT_S = 90
+CACHE_MAX = 60
+
+# Model menu. Prices are USD per million tokens (input, output); only used for
+# the cost line, shown as an estimate. Same menu as the Hub.
+MODELS = {
+    "claude-sonnet-5-5": {"label": "Claude Sonnet 5.5 (recommended)", "in": 2, "out": 10},
+    "claude-sonnet-5": {"label": "Claude Sonnet 5", "in": 2, "out": 10},
+    "claude-haiku-4-5": {"label": "Claude Haiku 4.5 (cheapest)", "in": 1, "out": 5},
+    "claude-opus-5": {"label": "Claude Opus 5 (most thorough)", "in": 5, "out": 25},
+}
+MODEL_DEFAULT = "claude-sonnet-5-5"
+KEY_RE = re.compile(r"^sk-ant-[A-Za-z0-9_-]{20,}$")
+
+
+# =============================================================================
+# 3MF geometry (port of the Hub's modules/mesh3mf.js)
+# =============================================================================
+MAX_BYTES = 160 * 1024 * 1024  # uncompressed XML across all mesh files
+STEEP_DEG = 60   # normal angle from straight down; < 60 = leans more than 30 deg past vertical (Orca's default support threshold)
+FLAT_DEG = 10    # faces this close to horizontal, pointing down, are undersides
+BED_EPS = 0.3    # mm above the lowest point still counts as touching the bed
+IDENTITY = [1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0, 0, 0, 0]
+
+_OBJECT_RE = re.compile(rb"<object\b([^>]*)>(.*?)</object>", re.S)
+_VERT_FAST = re.compile(rb'<vertex x="([^"]*)" y="([^"]*)" z="([^"]*)"')
+_TRI_FAST = re.compile(rb'<triangle v1="(\d+)" v2="(\d+)" v3="(\d+)"([^>]*)>')
+_VERT_TAG = re.compile(rb"<vertex\s([^>]*)>")
+_TRI_TAG = re.compile(rb"<triangle\s([^>]*)>")
+_COMPONENT_RE = re.compile(rb"<component\s([^>]*)>")
+_ITEM_RE = re.compile(rb"<item\s([^>]*)>")
+_META_RE = re.compile(r'<metadata name="([^"]+)">([^<]*)</metadata>')
+
+
+def _attr(tag: bytes, name: str):
+    m = re.search(rb"(?:^|\s)" + re.escape(name.encode()) + rb"=(\"([^\"]*)\"|'([^']*)')", tag)
+    if not m:
+        return None
+    v = m.group(2) if m.group(2) is not None else m.group(3)
+    return v.decode("utf-8", "replace")
+
+
+def parse_transform(s):
+    if not s:
+        return None
+    try:
+        n = [float(x) for x in str(s).split()]
+    except ValueError:
+        return None
+    return n if len(n) == 12 else None
+
+
+def compose(P, C):
+    """child C then parent P: p'' = (p*C + tc)*P + tp (3x4 row-major lists)."""
+    a00, a01, a02, a10, a11, a12, a20, a21, a22, ax, ay, az = C
+    b00, b01, b02, b10, b11, b12, b20, b21, b22, bx, by, bz = P
+    return [
+        a00 * b00 + a01 * b10 + a02 * b20, a00 * b01 + a01 * b11 + a02 * b21, a00 * b02 + a01 * b12 + a02 * b22,
+        a10 * b00 + a11 * b10 + a12 * b20, a10 * b01 + a11 * b11 + a12 * b21, a10 * b02 + a11 * b12 + a12 * b22,
+        a20 * b00 + a21 * b10 + a22 * b20, a20 * b01 + a21 * b11 + a22 * b21, a20 * b02 + a21 * b12 + a22 * b22,
+        ax * b00 + ay * b10 + az * b20 + bx, ax * b01 + ay * b11 + az * b21 + by, ax * b02 + ay * b12 + az * b22 + bz,
+    ]
+
+
+def parse_model(data: bytes) -> dict:
+    """One .model document -> {metadata, objects: {id: {mesh, components}}, build: [...]}."""
+    out = {"metadata": {}, "objects": {}, "build": []}
+    rpos = data.find(b"<resources")
+    head = data[: rpos if rpos > 0 else 4000].decode("utf-8", "replace")
+    for m in _META_RE.finditer(head):
+        out["metadata"][m.group(1)] = m.group(2)
+    for om in _OBJECT_RE.finditer(data):
+        oid = _attr(om.group(1), "id")
+        body = om.group(2)
+        obj = {"id": oid, "mesh": None, "components": []}
+        if b"<vertex" in body:
+            verts = _VERT_FAST.findall(body)
+            if verts:
+                V = np.array(verts, dtype="S40").astype(np.float64)
+            else:  # attributes in another order: slower generic path
+                V = np.array([[float(_attr(t, k) or 0) for k in ("x", "y", "z")] for t in _VERT_TAG.findall(body)], dtype=np.float64)
+            tris = _TRI_FAST.findall(body)
+            painted, sup, paint = 0, 0, {}
+            if tris:
+                T = np.array([(a, b, c) for a, b, c, _ in tris], dtype="S12").astype(np.int64)
+                rests = (t[3] for t in tris)
+            else:
+                tags = _TRI_TAG.findall(body)
+                T = np.array([[int(_attr(t, k) or 0) for k in ("v1", "v2", "v3")] for t in tags], dtype=np.int64)
+                rests = tags
+            for rest in rests:
+                if not rest or rest.strip() in (b"/", b""):
+                    continue
+                # Bambu/Orca paint faces with paint_color, Prusa with slic3rpe:mmu_segmentation;
+                # supports with paint_supports / slic3rpe:custom_supports.
+                pc = _attr(rest, "paint_color") or _attr(rest, "slic3rpe:mmu_segmentation")
+                if pc:
+                    painted += 1
+                    paint[pc] = paint.get(pc, 0) + 1
+                if _attr(rest, "paint_supports") or _attr(rest, "slic3rpe:custom_supports"):
+                    sup += 1
+            if len(T):
+                obj["mesh"] = {"verts": V.reshape(-1, 3), "tris": T.reshape(-1, 3), "paint": paint, "painted": painted, "supPainted": sup}
+        for c in _COMPONENT_RE.findall(body):
+            obj["components"].append({
+                "objectid": _attr(c, "objectid"),
+                "path": _attr(c, "p:path"),
+                "transform": parse_transform(_attr(c, "transform")) or IDENTITY,
+            })
+        out["objects"][oid] = obj
+    for it in _ITEM_RE.findall(data):
+        out["build"].append({
+            "objectid": _attr(it, "objectid"),
+            "path": _attr(it, "p:path"),
+            "transform": parse_transform(_attr(it, "transform")) or IDENTITY,
+            "printable": _attr(it, "printable"),
+        })
+    return out
+
+
+def measure(mesh: dict, M) -> dict:
+    """Measure one mesh placed by a 3x4 transform. Vectorized port of mesh3mf.js measure()."""
+    V, T = mesh["verts"], mesh["tris"]
+    R = np.array(M[:9], dtype=np.float64).reshape(3, 3)
+    t = np.array(M[9:12], dtype=np.float64)
+    P = V @ R + t
+    mn, mx = P.min(axis=0), P.max(axis=0)
+    nv = len(P)
+    ok = (T < nv).all(axis=1)
+    T = T[ok]
+    A, B, C = P[T[:, 0]], P[T[:, 1]], P[T[:, 2]]
+    n = np.cross(B - A, C - A)
+    l = np.linalg.norm(n, axis=1)
+    good = l > 1e-9
+    A, B, C, n, l = A[good], B[good], C[good], n[good], l[good]
+    ar = l / 2
+    area = float(ar.sum())
+    vol = abs(float((A * n).sum() / 6))
+    dz = n[:, 2] / l
+    cos_steep, cos_flat = np.cos(np.radians(STEEP_DEG)), np.cos(np.radians(FLAT_DEG))
+    bed_z = mn[2] + BED_EPS
+    down = -dz
+    is_down = dz < 0
+    flat_mask = is_down & (down >= cos_flat)
+    on_bed = (A[:, 2] <= bed_z) & (B[:, 2] <= bed_z) & (C[:, 2] <= bed_z)
+    steep_mask = is_down & ~flat_mask & (down > cos_steep)
+    mild_mask = is_down & ~flat_mask & ~steep_mask
+    up_flat = (~is_down) & (dz >= cos_flat)
+    return {
+        "minx": float(mn[0]), "miny": float(mn[1]), "minz": float(mn[2]),
+        "maxx": float(mx[0]), "maxy": float(mx[1]), "maxz": float(mx[2]),
+        "area": area, "volume": vol,
+        "steep": float(ar[steep_mask].sum()), "flat": float(ar[flat_mask & ~on_bed].sum()),
+        "flatBed": float(ar[flat_mask & on_bed].sum()), "mild": float(ar[mild_mask].sum()),
+        "upFlat": float(ar[up_flat].sum()), "tris": int(len(T)),
+    }
+
+
+def plates_from_model_settings(xml: str) -> dict:
+    """Metadata/model_settings.config -> {plates: [{id, objects}], names: {id: name}, extruders: {id: n}}."""
+    t = str(xml or "")
+    names, extruders = {}, {}
+    for m in re.finditer(r'<object\s+id="(\d+)"[^>]*>(.*?)</object>', t, re.S):
+        nm = re.search(r'<metadata key="name" value="([^"]*)"', m.group(2))
+        if nm:
+            names[m.group(1)] = nm.group(1)
+        ex = re.search(r'<metadata key="extruder" value="(\d+)"', m.group(2))
+        if ex:
+            extruders[m.group(1)] = int(ex.group(1))
+    plates = []
+    for m in re.finditer(r"<plate>(.*?)</plate>", t, re.S):
+        pid = re.search(r'<metadata key="plater_id" value="(\d+)"', m.group(1))
+        objs = re.findall(r'<metadata key="object_id" value="(\d+)"', m.group(1))
+        plates.append({"id": int(pid.group(1)) if pid else len(plates) + 1, "objects": objs})
+    return {"plates": plates, "names": names, "extruders": extruders}
+
+
+def _r1(x):
+    return round(x * 10) / 10
+
+
+def _r2(x):
+    return round(x * 100) / 100
+
+
+def _pct(a, b):
+    return round(a / b * 1000) / 10 if b > 0 else 0
+
+
+def facts_3mf(zf: zipfile.ZipFile, only=None, names=None, max_bytes=MAX_BYTES) -> dict:
+    """What the meshes say about how the plate will print. only: set of root object ids (one plate)."""
+    if np is None:
+        return {"ok": False, "reason": "numpy is not installed for the plugin"}
+    t0 = time.time()
+    infos = {i.filename.lstrip("/"): i for i in zf.infolist()}
+    lower = {k.lower(): k for k in infos}
+    if "3d/3dmodel.model" not in lower:
+        return {"ok": False, "reason": "no 3D/3dmodel.model in the file"}
+    state = {"bytes": 0, "truncated": False}
+    docs = {}
+
+    def load(path_key):
+        key = str(path_key or "3D/3dmodel.model").lstrip("/")
+        if key in docs:
+            return docs[key]
+        real = infos.get(key) or infos.get(lower.get(key.lower(), ""))
+        if real is None:
+            docs[key] = None
+            return None
+        if state["bytes"] + real.file_size > max_bytes:
+            state["truncated"] = True
+            docs[key] = None
+            return None
+        state["bytes"] += real.file_size
+        docs[key] = parse_model(zf.read(real))
+        return docs[key]
+
+    root = load("3D/3dmodel.model")
+    if not root:
+        return {"ok": False, "reason": "could not read 3D/3dmodel.model"}
+    leaves = []
+
+    def walk(path_key, objectid, M, depth, root_id):
+        if depth > 8:
+            return
+        doc = load(path_key)
+        obj = doc and doc["objects"].get(str(objectid))
+        if not obj:
+            return
+        if obj["mesh"]:
+            leaves.append({"key": f"{path_key or 'root'}#{objectid}", "mesh": obj["mesh"], "M": M, "rootId": root_id})
+            return
+        for c in obj["components"]:
+            walk(c["path"] or path_key, c["objectid"], compose(M, c["transform"]), depth + 1, root_id)
+
+    for it in root["build"]:
+        if it["printable"] == "0" or (only and str(it["objectid"]) not in only):
+            continue
+        walk(it["path"], it["objectid"], it["transform"], 0, str(it["objectid"]))
+
+    inst = []
+    for lf in leaves:
+        s = measure(lf["mesh"], lf["M"])
+        s.update(key=lf["key"], rootId=lf["rootId"], painted=lf["mesh"]["painted"], paint=lf["mesh"]["paint"], supPainted=lf["mesh"]["supPainted"])
+        inst.append(s)
+    if not inst:
+        return {"ok": False, "reason": "mesh data past the size budget" if state["truncated"] else "no printable mesh found", "truncated": state["truncated"]}
+
+    g = {k: 0.0 for k in ("area", "volume", "steep", "flat", "bed", "mild", "upFlat")}
+    g.update(minx=min(s["minx"] for s in inst), miny=min(s["miny"] for s in inst), minz=min(s["minz"] for s in inst),
+             maxx=max(s["maxx"] for s in inst), maxy=max(s["maxy"] for s in inst), maxz=max(s["maxz"] for s in inst))
+    tris = 0
+    for s in inst:
+        for k in ("area", "volume", "steep", "mild", "upFlat"):
+            g[k] += s[k]
+        tris += s["tris"]
+    floating = 0
+    for s in inst:
+        if s["minz"] > g["minz"] + 0.5:
+            g["flat"] += s["flat"] + s["flatBed"]
+            floating += 1
+        else:
+            g["flat"] += s["flat"]
+            g["bed"] += s["flatBed"]
+    w, d, h = g["maxx"] - g["minx"], g["maxy"] - g["miny"], g["maxz"] - g["minz"]
+    footprint = max(w * d, 1e-9)
+    tallest = None
+    for s in inst:
+        ih, iw, idd = s["maxz"] - s["minz"], s["maxx"] - s["minx"], s["maxy"] - s["miny"]
+        aspect = ih / max(min(iw, idd), 0.01)
+        if not tallest or ih > tallest["height_mm"]:
+            tallest = {"height_mm": _r1(ih), "base_mm": [_r1(iw), _r1(idd)], "aspect": _r1(aspect), "rootId": s["rootId"]}
+    paint, painted_tris = {}, 0
+    for s in inst:
+        if s["painted"]:
+            painted_tris += s["painted"]
+            for k, v in s["paint"].items():
+                paint[k] = paint.get(k, 0) + v
+    sup_tris = sum(s["supPainted"] for s in inst)
+    groups = {}
+    for s in inst:
+        gg = groups.setdefault(s["key"], {"copies": 0, "volume": 0.0, "rootIds": set(), "size": [0, 0, 0]})
+        gg["copies"] += 1
+        gg["volume"] += s["volume"]
+        gg["rootIds"].add(s["rootId"])
+        gg["size"] = [_r1(s["maxx"] - s["minx"]), _r1(s["maxy"] - s["miny"]), _r1(s["maxz"] - s["minz"])]
+    names = names or {}
+    parts = [{
+        "name": next((names[i] for i in sorted(gg["rootIds"]) if names.get(i)), None),
+        "copies": gg["copies"], "size_mm": gg["size"], "volume_cm3": _r2(gg["volume"] / 1000),
+    } for gg in sorted(groups.values(), key=lambda x: -x["volume"])[:12]]
+    return {
+        "ok": True, "truncated": state["truncated"], "bytes": state["bytes"], "ms": int((time.time() - t0) * 1000),
+        "instances": len(inst), "meshes": len(groups), "triangles": tris,
+        "size_mm": [_r1(w), _r1(d), _r1(h)], "height_mm": _r1(h), "footprint_cm2": _r1(footprint / 100),
+        "volume_cm3": _r2(g["volume"] / 1000), "area_cm2": _r1(g["area"] / 100), "solid_g_pla": _r1(g["volume"] / 1000 * 1.24),
+        "overhang": {
+            "steep_pct": _pct(g["steep"], g["area"]),
+            "flat_unsupported_pct": _pct(g["flat"], g["area"]),
+            "mild_pct": _pct(g["mild"], g["area"]),
+            "bed_contact_cm2": _r1(g["bed"] / 100),
+            "bed_contact_pct_of_footprint": _pct(g["bed"], footprint),
+            "floating_instances": floating,
+        },
+        "tallest": tallest,
+        "paint": {"colors": len(paint), "painted_tris": painted_tris, "painted_pct": _pct(painted_tris, tris)},
+        "support_paint": {"painted_tris": sup_tris},
+        "parts": parts,
+        "metadata": {k: root["metadata"][k] for k in ("Title", "Designer", "ProfileTitle", "Application", "License") if root["metadata"].get(k)},
+    }
+
+
+def pick_vision_thumb(names_sizes, plate_id=1):
+    """The plate render Orca saved in the copy: this plate's mid-size render first."""
+    order = [rf"^Metadata/plate_{plate_id}\.png$", r"^Metadata/plate_1\.png$", r"^Metadata/plate_\d+\.png$",
+             rf"^Metadata/plate_{plate_id}_small\.png$", r"^Metadata/plate_\d+_small\.png$",
+             r"^Metadata/thumbnail.*\.png$", r"^Thumbnails/.*\.png$"]
+    for pat in order:
+        rx = re.compile(pat, re.I)
+        for name, size in names_sizes:
+            if rx.match(name) and size <= 900 * 1024:
+                return name
+    return None
+
+
+# =============================================================================
+# Settings the project carries (Metadata/project_settings.config in the copy)
+# =============================================================================
+# Keys worth carrying into the brief. The copy holds Orca's full effective
+# config (active presets + project overrides), so these are what Orca would
+# slice with right now.
+PROJECT_KEYS = [
+    "printer_model", "printer_settings_id", "print_settings_id", "nozzle_diameter",
+    "layer_height", "initial_layer_print_height", "wall_loops", "top_shell_layers", "bottom_shell_layers",
+    "sparse_infill_density", "sparse_infill_pattern",
+    "enable_support", "support_type", "support_style", "support_threshold_angle", "support_on_build_plate_only", "support_interface_top_layers",
+    "enable_prime_tower", "prime_tower_width", "prime_volume", "flush_multiplier",
+    "brim_type", "brim_width", "skirt_loops", "curr_bed_type",
+    "nozzle_temperature", "nozzle_temperature_initial_layer", "hot_plate_temp", "textured_plate_temp", "cool_plate_temp",
+    "fan_min_speed", "fan_max_speed", "slow_down_layer_time", "overhang_fan_speed",
+    "outer_wall_speed", "inner_wall_speed", "sparse_infill_speed", "initial_layer_speed",
+    "seam_position", "ironing_type", "detect_thin_wall", "only_one_wall_top", "xy_hole_compensation", "elefant_foot_compensation",
+    "filament_type", "filament_settings_id", "filament_vendor",
+]
+
+
+def as_list(v):
+    if isinstance(v, list):
+        return [str(x) for x in v]
+    if v is None:
+        return []
+    return str(v).split(";")
+
+
+def project_lines(ps: dict) -> list:
+    lines = []
+    for k in PROJECT_KEYS:
+        if k not in ps:
+            continue
+        v = ";".join(as_list(ps[k])) if isinstance(ps[k], list) else str(ps[k])
+        if len(v) > 120:
+            v = v[:117] + "..."
+        lines.append(f"  {k} = {v}")
+    return lines
+
+
+def printer_lines(ps: dict) -> list:
+    """The target machine, from the printer preset baked into the copy."""
+    noz = as_list(ps.get("nozzle_diameter"))
+    area = str(ps.get("printable_area") or "")
+    size = None
+    try:
+        pts = [tuple(float(c) for c in p.split("x")) for p in as_list(ps.get("printable_area")) if "x" in p] or \
+              [tuple(float(c) for c in p.split("x")) for p in area.split(",") if "x" in p]
+        if pts:
+            size = (_r1(max(p[0] for p in pts) - min(p[0] for p in pts)), _r1(max(p[1] for p in pts) - min(p[1] for p in pts)))
+    except ValueError:
+        size = None
+    parts = [str(ps.get("printer_model") or ps.get("printer_settings_id") or "unknown printer")]
+    if noz:
+        parts.append(f"{len(noz)} extruder{'s' if len(noz) != 1 else ''} / tool head{'s' if len(noz) != 1 else ''}, nozzle {noz[0]} mm")
+    if size:
+        parts.append(f"bed {size[0]} x {size[1]} mm")
+    if ps.get("printable_height"):
+        parts.append(f"max height {ps.get('printable_height')} mm")
+    return ["PRINTER (active printer preset): " + ", ".join(parts)]
+
+
+def filament_lines(ps: dict, used_slots=None) -> list:
+    """What each filament slot holds in Orca, with the temps those presets carry."""
+    names = as_list(ps.get("filament_settings_id"))
+    types = as_list(ps.get("filament_type"))
+    vendors = as_list(ps.get("filament_vendor"))
+    colors = as_list(ps.get("filament_colour"))
+    temps = as_list(ps.get("nozzle_temperature"))
+    beds = {k: as_list(ps.get(k)) for k in ("hot_plate_temp", "textured_plate_temp", "cool_plate_temp")}
+    n = max(len(names), len(types), len(colors), 0)
+    out = ["FILAMENT SLOTS SET IN ORCA (slot: preset, type, color, nozzle temp; bed temps by plate type)" +
+           ("; slots the plate uses: " + ", ".join(str(s) for s in sorted(used_slots)) if used_slots else "") + ":"]
+    for i in range(n):
+        g = lambda arr: arr[i] if i < len(arr) and arr[i] not in ("", "nil") else None
+        bits = [x for x in (g(names), g(types), g(vendors), g(colors)) if x]
+        if g(temps):
+            bits.append(g(temps) + " C nozzle")
+        bt = [f"{k.split('_')[0]} {g(v)}" for k, v in beds.items() if g(v)]
+        if bt:
+            bits.append("bed " + "/".join(bt) + " C")
+        out.append(f"  {i + 1}: " + ", ".join(bits))
+    if n == 0:
+        out.append("  (no filament settings in the project)")
+    return out
+
+
+def model_brief_lines(name, facts, objects, ps, plate, flexi=None) -> list:
+    L = ["FILE: " + name]
+    md = (facts or {}).get("metadata") or {}
+    tit = [x for x in (f'title "{md["Title"]}"' if md.get("Title") else None,
+                       f"by {md['Designer']}" if md.get("Designer") else None,
+                       f'designer\'s profile "{md["ProfileTitle"]}"' if md.get("ProfileTitle") else None,
+                       f"saved by {md['Application']}" if md.get("Application") else None) if x]
+    if tit:
+        L.append("PROJECT: " + ", ".join(tit))
+    if plate and plate.get("of", 1) > 1:
+        L.append(f"PLATE: {plate['n']} of {plate['of']} in this project (only this plate is measured below)")
+    if facts and facts.get("ok"):
+        f, o = facts, facts["overhang"]
+        L.append(f"GEOMETRY (measured from the meshes, mm): plate footprint {f['size_mm'][0]} x {f['size_mm'][1]}, tallest point {f['height_mm']}; "
+                 f"{f['instances']} part{'' if f['instances'] == 1 else 's'} on the plate ({f['meshes']} distinct mesh{'' if f['meshes'] == 1 else 'es'}), "
+                 f"{f['triangles']:,} triangles; solid volume {f['volume_cm3']} cm3 ({f['solid_g_pla']} g if printed solid in PLA); surface {f['area_cm2']} cm2"
+                 + ("; NOTE: mesh data past the size budget, numbers are partial" if f.get("truncated") else ""))
+        L.append(f"OVERHANGS: {o['steep_pct']}% of the surface faces down steeper than 30 degrees from vertical (needs support at Orca's default threshold); "
+                 f"{o['flat_unsupported_pct']}% is flat underside not on the bed (bridges or floating)"
+                 + (f"; {o['floating_instances']} part{' sits' if o['floating_instances'] == 1 else 's sit'} above the plate with nothing under it" if o["floating_instances"] else "")
+                 + f"; bed contact {o['bed_contact_cm2']} cm2 = {o['bed_contact_pct_of_footprint']}% of the footprint")
+        if f.get("tallest"):
+            t = f["tallest"]
+            L.append(f"STABILITY: tallest part is {t['height_mm']} mm on a {t['base_mm'][0]} x {t['base_mm'][1]} mm base (height {t['aspect']}x its narrowest base dimension)")
+        if f["paint"]["colors"]:
+            p = f["paint"]
+            # The paint codes are Orca's per-face segmentation strings, not colors, so their count
+            # is not reported as a color count (the Hub's brief does; it overstates).
+            L.append(f"PAINT: {p['painted_pct']}% of faces are color-painted - multi-color by painting, not by separate objects")
+        if f["support_paint"]["painted_tris"]:
+            L.append(f"SUPPORT PAINT: {f['support_paint']['painted_tris']:,} faces carry support enforcers/blockers the designer painted - those supports are intended")
+        if f.get("parts"):
+            L.append("PARTS (largest first): " + "; ".join(
+                f"{p['name'] or 'part'}{' x' + str(p['copies']) if p['copies'] > 1 else ''} {'x'.join(str(v) for v in p['size_mm'])} mm {p['volume_cm3']} cm3" for p in f["parts"]))
+    else:
+        L.append("GEOMETRY: not measured (" + str((facts or {}).get("reason") or "no mesh") + ")")
+    if objects:
+        L.append("OBJECTS (name, filament slot): " + "; ".join(f"{o['name']}{' (' + str(o['extruder']) + ')' if o.get('extruder') else ''}" for o in objects[:16]) + ("; ..." if len(objects) > 16 else ""))
+    L.extend(printer_lines(ps))
+    L.extend(filament_lines(ps, {o["extruder"] for o in objects or [] if o.get("extruder")}))
+    L.append("CURRENT SETTINGS IN ORCA (active presets plus any project overrides - what it would slice with now):")
+    pl = project_lines(ps)
+    L.extend(pl if pl else ["  (no project settings in the copy)"])
+    if flexi and flexi.get("flexi"):
+        L.append(f"HOUSE NOTE: this is treated as a flexi model ({flexi['why']}); its support settings stay as the designer set them.")
+    return L
+
+
+# =============================================================================
+# Guardrail + house rules (port of the Hub's modules/tuning.js)
+# =============================================================================
+def _num(lo, hi, integer=False, filament=False):
+    return {"kind": "num", "lo": lo, "hi": hi, "int": integer, "filament": filament}
+
+
+def _pctr(lo, hi):
+    return {"kind": "pct", "lo": lo, "hi": hi, "filament": False}
+
+
+def _bool():
+    return {"kind": "bool", "filament": False}
+
+
+def _one_of(*vals):
+    return {"kind": "enum", "vals": list(vals), "filament": False}
+
+
+# key -> rule. Only these keys can be applied; anything else the model says is shown as advice.
+TUNE = {
+    "layer_height": _num(0.04, 0.32),
+    "initial_layer_print_height": _num(0.08, 0.4),
+    "wall_loops": _num(1, 10, True),
+    "top_shell_layers": _num(0, 20, True),
+    "bottom_shell_layers": _num(0, 20, True),
+    "sparse_infill_density": _pctr(0, 100),
+    "sparse_infill_pattern": _one_of("grid", "gyroid", "cubic", "triangles", "tri-hexagon", "honeycomb", "adaptivecubic", "lightning", "line", "zig-zag", "crosshatch", "supportcubic", "alignedrectilinear", "3dhoneycomb", "hilbertcurve", "archimedeanchords", "octagramspiral", "concentric"),
+    "enable_support": _bool(),
+    "support_type": _one_of("normal(auto)", "tree(auto)", "normal(manual)", "tree(manual)"),
+    "support_threshold_angle": _num(0, 90, True),
+    "support_on_build_plate_only": _bool(),
+    "brim_type": _one_of("auto_brim", "brim_ears", "outer_only", "inner_only", "outer_and_inner", "no_brim"),
+    "brim_width": _num(0, 20),
+    "skirt_loops": _num(0, 10, True),
+    "enable_prime_tower": _bool(),
+    "prime_volume": _num(0, 150),
+    "wipe_tower_extra_rib_length": _num(0, 50),
+    "prime_tower_brim_width": _num(0, 20),
+    "seam_position": _one_of("nearest", "aligned", "back", "random"),
+    "ironing_type": _one_of("no ironing", "top", "topmost", "solid"),
+    "only_one_wall_top": _bool(),
+    "detect_thin_wall": _bool(),
+    "elefant_foot_compensation": _num(0, 1),
+    "outer_wall_speed": _num(10, 500),
+    "inner_wall_speed": _num(10, 600),
+    "sparse_infill_speed": _num(10, 600),
+    "initial_layer_speed": _num(5, 200),
+    "nozzle_temperature": _num(170, 320, True, True),
+    "nozzle_temperature_initial_layer": _num(170, 320, True, True),
+    "hot_plate_temp": _num(0, 120, True, True),
+    "textured_plate_temp": _num(0, 120, True, True),
+    "cool_plate_temp": _num(0, 120, True, True),
+    "fan_min_speed": _num(0, 100, True, True),
+    "fan_max_speed": _num(0, 100, True, True),
+    "slow_down_layer_time": _num(0, 60, True, True),
+}
+ON = re.compile(r"^(1|true|yes|on|enabled?|everywhere)$", re.I)
+OFF = re.compile(r"^(0|false|no|off|disabled?|none)$", re.I)
+ENUM_ALIAS = {
+    "support_type": {"tree": "tree(auto)", "tree auto": "tree(auto)", "normal": "normal(auto)", "normal auto": "normal(auto)", "tree manual": "tree(manual)", "normal manual": "normal(manual)"},
+    "brim_type": {"auto": "auto_brim", "mouse ears": "brim_ears", "ears": "brim_ears", "brim ears": "brim_ears", "outer brim only": "outer_only", "outer": "outer_only", "outer only": "outer_only", "inner only": "inner_only", "inner brim only": "inner_only", "outer and inner": "outer_and_inner", "no brim": "no_brim", "none": "no_brim", "off": "no_brim"},
+    "ironing_type": {"none": "no ironing", "off": "no ironing", "no": "no ironing", "top surfaces": "top", "topmost surface": "topmost", "all solid": "solid"},
+    "sparse_infill_pattern": {"adaptive cubic": "adaptivecubic", "rectilinear": "line", "aligned rectilinear": "alignedrectilinear", "3d honeycomb": "3dhoneycomb", "hilbert curve": "hilbertcurve", "zig zag": "zig-zag", "support cubic": "supportcubic", "tri hexagon": "tri-hexagon"},
+}
+_NUM_RE = re.compile(r"^(-?\d+(?:\.\d+)?)\s*(%|mm/s|mm|°c|°|c|s|sec|seconds|layers?|loops?|walls?)?$", re.I)
+
+
+def _fmt_num(n: float) -> str:
+    return str(int(n)) if float(n).is_integer() else repr(float(n))
+
+
+def normalize(key, raw):
+    """One suggested value -> {'value': str Orca stores} or {'error': why}. Never clamps or guesses."""
+    rule = TUNE.get(key)
+    if not rule:
+        return {"error": "not a setting this button may change"}
+    s = str("" if raw is None else raw).strip()
+    if not s:
+        return {"error": "no value"}
+    if ";" in s or "\n" in s:
+        return {"error": "more than one value"}
+    if rule["kind"] == "bool":
+        if ON.match(s):
+            return {"value": "1"}
+        if OFF.match(s):
+            return {"value": "0"}
+        return {"error": "not on or off"}
+    if rule["kind"] == "enum":
+        low = re.sub(r"\s*\)\s*", " ", re.sub(r"\s*\(\s*", " ", re.sub(r"[_\s]+", " ", s.lower()))).strip()
+        for v in rule["vals"]:
+            if v.lower() == s.lower():
+                return {"value": v}
+        alias = ENUM_ALIAS.get(key, {}).get(low)
+        if alias:
+            return {"value": alias}
+        squash = lambda x: re.sub(r"[^a-z0-9]", "", x.lower())
+        for v in rule["vals"]:
+            if squash(v) == squash(s):
+                return {"value": v}
+        return {"error": "not one of Orca's choices (" + ", ".join(rule["vals"][:6]) + (", ..." if len(rule["vals"]) > 6 else "") + ")"}
+    m = _NUM_RE.match(s)
+    if not m:
+        return {"error": "not a single number"}
+    n = float(m.group(1))
+    unit = m.group(2)
+    if rule["kind"] == "pct":
+        if unit and unit != "%":
+            return {"error": "not a percentage"}
+        if n < rule["lo"] or n > rule["hi"]:
+            return {"error": f"outside {rule['lo']}-{rule['hi']}%"}
+        return {"value": _fmt_num(n) + "%"}
+    if unit == "%":
+        return {"error": "a percentage where Orca wants a number"}
+    if rule["int"] and not n.is_integer():
+        return {"error": "must be a whole number"}
+    if n < rule["lo"] or n > rule["hi"]:
+        return {"error": f"outside {_fmt_num(rule['lo'])}-{_fmt_num(rule['hi'])}"}
+    return {"value": _fmt_num(n)}
+
+
+# The shop's defaults (Danny's, same as the Hub's). Every one is a setting in the
+# panel; a blank field turns that rule off.
+HOUSE = {"infill": "12%", "infillPct": 12, "pattern": "gyroid", "minLayer": 0.16, "primeVolume": None, "ribLength": None, "towerBrim": None}
+PATTERNS = TUNE["sparse_infill_pattern"]["vals"]
+FLEXI_RE = re.compile(r"\b(flexi|flexy|articulated|articulating)\b", re.I)
+SUPPORT_KEYS = {"enable_support", "support_type", "support_threshold_angle", "support_on_build_plate_only"}
+INFILL_KEYS = {"sparse_infill_density", "sparse_infill_pattern"}
+PRIME_KEYS = {"prime_volume": ("primeVolume", "Prime volume (house)"),
+              "wipe_tower_extra_rib_length": ("ribLength", "Prime tower rib length (house)"),
+              "prime_tower_brim_width": ("towerBrim", "Prime tower brim (house)")}
+
+
+def house_conf(h: dict | None) -> dict:
+    """Saved house settings -> rules. Absent keys use HOUSE; an explicit None or "" turns a rule off."""
+    h = h if isinstance(h, dict) else {}
+
+    def num_or_off(key, dflt, lo, hi):
+        if key not in h:
+            return dflt
+        v = h[key]
+        if v is None or str(v).strip() == "":
+            return None
+        try:
+            n = float(str(v).rstrip("%"))
+        except ValueError:
+            return dflt
+        return n if lo <= n <= hi else dflt
+
+    infill = num_or_off("infill", HOUSE["infillPct"], 0, 100)
+    pat = str(h.get("pattern") or "").strip().lower()
+    out = {
+        "infillPct": infill,
+        "infill": None if infill is None else _fmt_num(infill) + "%",
+        "pattern": pat if pat in PATTERNS else HOUSE["pattern"],
+        "minLayer": num_or_off("minLayer", HOUSE["minLayer"], 0.04, 0.32),
+    }
+    for k, lo, hi in (("primeVolume", 1, 150), ("ribLength", 0, 50), ("towerBrim", 0, 20)):
+        out[k] = num_or_off(k, None, lo, hi)
+    return out
+
+
+def is_flexi(texts=(), designer="", designers=()):
+    for t in texts:
+        m = FLEXI_RE.search(str(t or ""))
+        if m:
+            return {"flexi": True, "why": f'"{m.group(1)}" in "{str(t)[:60]}"'}
+    d = str(designer or "").strip().lower()
+    if d and any(str(x).strip().lower() == d for x in designers or ()):
+        return {"flexi": True, "why": f"{designer} is on the flexi designer list"}
+    return {"flexi": False, "why": None}
+
+
+def _val_of(row):
+    s = row.get("set")
+    return str(s if s is not None and str(s).strip() != "" else row.get("value", ""))
+
+
+def _num_of(row):
+    m = re.search(r"-?\d+(?:\.\d+)?", _val_of(row))
+    return float(m.group(0)) if m else float("nan")
+
+
+def house_rules(ps, settings, h):
+    """ps: current settings; settings: the AI's rows; h: {rules, flexi, supportPaint, structural}.
+    Returns {settings (allowed to be written), notes [{key, value, reason}]}."""
+    R = h.get("rules") or house_conf({})
+    flexi = bool(h.get("flexi") and h["flexi"].get("flexi"))
+    structural = bool(h.get("structural") and h["structural"].get("is"))
+    designer_supports = str((ps or {}).get("enable_support")) == "1"
+    out, notes = [], []
+    note = lambda row, reason: notes.append({"key": row.get("key"), "value": str(row.get("value") or ""), "reason": "house rule: " + reason})
+    density = pattern = None
+    for row in settings or []:
+        key = str(row.get("key") or "").strip()
+        if key in SUPPORT_KEYS:
+            if flexi:
+                note(row, f"flexi - supports stay as the designer set them ({h['flexi'].get('why') or 'flexi'})")
+                continue
+            sp = h.get("supportPaint")
+            if key == "enable_support" and designer_supports and not ON.match(_val_of(row).strip()) and (sp is None or sp > 0):
+                note(row, f"the designer painted supports on {sp} faces; they stay on" if sp else "supports stay on - the painted supports could not be counted")
+                continue
+        if key == "layer_height" and R.get("minLayer") is not None and _num_of(row) < R["minLayer"]:
+            note(row, f"layers never below {_fmt_num(R['minLayer'])} mm")
+            continue
+        if key in INFILL_KEYS and R.get("infillPct") is not None:
+            if not structural:
+                note(row, f"infill is {R['infill']} {R['pattern']} unless the part is structural")
+                continue
+            if key == "sparse_infill_density":
+                density = row
+            else:
+                pattern = row
+            continue
+        out.append(row)
+    if R.get("infillPct") is not None:
+        d = R["infill"]
+        if structural and density:
+            n = _num_of(density)
+            if n >= R["infillPct"]:
+                d = _fmt_num(n) + "%"
+            else:
+                note(density, f"structural infill is never under the house {R['infill']}")
+        if structural and pattern and _val_of(pattern).lower() != R["pattern"]:
+            note(pattern, f"infill pattern is {R['pattern']}")
+        out.append({"key": "sparse_infill_density", "label": "Infill (structural)" if structural else "Infill (house)", "value": d, "set": d,
+                    "why": (h["structural"].get("why") or "structural part") if structural else "house default"})
+        out.append({"key": "sparse_infill_pattern", "label": "Infill pattern (house)", "value": R["pattern"], "set": R["pattern"], "why": "house default"})
+    # Prime tower size, when the shop set one.
+    on = [k for k, (rk, _) in PRIME_KEYS.items() if R.get(rk) is not None]
+    if on:
+        kept = []
+        for row in out:
+            if row.get("key") in on:
+                notes.append({"key": row["key"], "value": str(row.get("value") or ""), "reason": f"house rule: the prime tower is the shop's ({_fmt_num(R[PRIME_KEYS[row['key']][0]])})"})
+                continue
+            kept.append(row)
+        ai_tower = next((x for x in kept if x.get("key") == "enable_prime_tower"), None)
+        tower = ON.match(_val_of(ai_tower).strip()) if ai_tower else str((ps or {}).get("enable_prime_tower")) == "1"
+        if tower:
+            rib = (ps or {}).get("wipe_tower_wall_type") is None or str(ps.get("wipe_tower_wall_type")) == "rib"
+            for k in on:
+                if k == "wipe_tower_extra_rib_length" and not rib:
+                    continue
+                v = _fmt_num(R[PRIME_KEYS[k][0]])
+                kept.append({"key": k, "label": PRIME_KEYS[k][1], "value": v, "set": v, "why": "house prime tower"})
+        out = kept
+    return {"settings": out, "notes": notes}
+
+
+def plan_rows(ps, ai_rows, h):
+    """Everything the panel shows: each row is 'apply' (tickable), 'same', 'blocked' or 'advice'."""
+    hr = house_rules(ps, ai_rows, h)
+    types = [t.strip().upper() for t in as_list((ps or {}).get("filament_type")) if t.strip()]
+    one_material = bool(types) and all(t == types[0] for t in types)
+    rows, seen = [], set()
+    for row in hr["settings"]:
+        key = str(row.get("key") or "").strip()
+        shown = str(row.get("value") or "")
+        base = {"key": key, "label": row.get("label") or key, "value": shown, "why": row.get("why") or "", "from": row.get("from")}
+        if not key:
+            continue
+        if key in seen:
+            rows.append({**base, "status": "blocked", "reason": "suggested twice; the first one was used"})
+            continue
+        seen.add(key)
+        if key not in TUNE:
+            rows.append({**base, "status": "advice", "reason": "change this one by hand in Orca"})
+            continue
+        n = normalize(key, _val_of(row))
+        if "error" in n:
+            rows.append({**base, "status": "blocked", "reason": n["error"]})
+            continue
+        cur = as_list((ps or {}).get(key)) if key in (ps or {}) else []
+        cur_now = cur[0] if cur else None
+        if cur and all(c == n["value"] for c in cur):
+            rows.append({**base, "status": "same", "set": n["value"], "reason": f"already {n['value']}"})
+            continue
+        if TUNE[key]["filament"] and not one_material:
+            rows.append({**base, "status": "blocked", "reason": "the slots hold different materials; set it per filament in Orca"})
+            continue
+        rows.append({**base, "status": "apply", "set": n["value"], "current": cur_now, "filament": TUNE[key]["filament"]})
+    for nt in hr["notes"]:
+        rows.append({"key": nt["key"], "label": nt["key"], "value": nt["value"], "why": "", "status": "blocked", "reason": nt["reason"]})
+    return rows
+
+
+# =============================================================================
+# Prompt and answer
+# =============================================================================
+def house_line(R) -> str:
+    if R.get("infillPct") is not None:
+        infill = (f"infill is {R['infill']} {R['pattern']} unless the part is structural (it carries a load, takes a screw, clips or hangs something); "
+                  f"if it is, set \"structural\" to {{\"is\":true,\"why\":\"...\"}} and give the infill density you want ({R['infill']} or more).")
+    else:
+        infill = "infill is yours to choose; when the part is structural (it carries a load, takes a screw, clips or hangs something), also set \"structural\" to {\"is\":true,\"why\":\"...\"}."
+    floor = f" Layer height is never below {_fmt_num(R['minLayer'])} mm." if R.get("minLayer") is not None else ""
+    pt = [x for x in (f"prime volume {_fmt_num(R['primeVolume'])} mm3" if R.get("primeVolume") is not None else None,
+                      f"rib length {_fmt_num(R['ribLength'])} mm" if R.get("ribLength") is not None else None,
+                      f"tower brim {_fmt_num(R['towerBrim'])} mm" if R.get("towerBrim") is not None else None) if x]
+    tower = f" The prime tower's size is set by the shop ({', '.join(pt)}) - do not suggest prime tower size changes." if pt else ""
+    return ("HOUSE RULES (the shop's own, enforced after you answer - work inside them): " + infill + floor + tower +
+            " On flexi or articulated models, support settings stay exactly as the designer set them - do not suggest support changes for those "
+            "(supports grow into the joint gaps and fuse them). Supports the designer painted stay on. When an area of a non-flexi model needs "
+            "support the designer did not give it, say where in \"watch\" (e.g. \"wing tips overhang - paint supports there\").")
+
+
+def model_system(R) -> str:
+    return "\n".join([
+        "You choose slicer settings for a 3MF project that is about to be sliced in OrcaSlicer. The target printer is described under PRINTER (from the active printer preset); if it has several tool heads, each holds one filament and tool changes are automatic.",
+        "You are given: the plate render saved in the project (an image, when there is one); geometry MEASURED from the meshes (sizes in mm, the tallest part against its narrowest base, what share of the surface faces down steeply enough to need support at Orca's 30 degree default, undersides that float, bed contact, painted faces, solid volume); the settings Orca would slice with right now (often the designer's profile, sometimes for a different printer); and the filament set in each slot.",
+        "Recommend the settings a careful operator would set before slicing this specific model for this specific machine and material. Anchor on the current settings: keep what is right, change only what the geometry, the material, or the printer calls for, and say why in a few words. Use Orca's setting keys so a person can find them. Temperatures follow the filament in the slots, not the designer's file.",
+        "Do not guess at geometry you were not given; the numbers are the truth, the image is for context (shape, detail, how parts sit). If the project already carries a support or brim choice that the numbers agree with, keep it and say so.",
+        "GOAL: the best-looking print at the fastest speed that still looks that good: spend time only where someone will see it, and never slow a whole print down for detail it does not have. Change something only when the model gives you a reason; do not list a setting whose value the project already has.",
+        house_line(R),
+        "These keys can be applied with one click, so prefer them: " + ", ".join(TUNE) + ". Other Orca keys are allowed but are shown as advice to set by hand.",
+        "Answer with ONE JSON object and nothing else, no code fence, this shape:",
+        '{"summary":"one sentence on what this model needs","settings":[{"key":"brim_width","label":"Brim width","value":"8 mm","set":"8","from":"5 mm","why":"tall part on a small base"}],"structural":{"is":false,"why":null},"watch":["short warnings, most important first"],"orientation":"one sentence, or null if the plate is fine as is"}',
+        'settings: at most 14 entries, most consequential first; "from" is the current value when yours differs, else null; "why" under 20 words. watch: at most 5. Keep values in the units Orca shows.',
+        '"set" is the exact value Orca stores for that key, with no units: plain numbers (0.12, 220, 3), percentages with a % sign (15%), on/off as 1 or 0, and choices as Orca\'s internal value (tree(auto), normal(auto), auto_brim, outer_only, brim_ears, no_brim, aligned, no ironing). One value per key - never a range or a list. Use null for advice that is not a single Orca setting.',
+    ])
+
+
+def parse_suggestion(text):
+    s = str(text or "")
+    a, b = s.find("{"), s.rfind("}")
+    if a < 0 or b <= a:
+        return None
+    try:
+        j = json.loads(s[a:b + 1])
+    except ValueError:
+        return None
+    if not isinstance(j, dict):
+        return None
+    st = lambda v: None if v is None else str(v)
+    rows = []
+    for x in (j.get("settings") if isinstance(j.get("settings"), list) else [])[:14]:
+        if not isinstance(x, dict):
+            continue
+        r = {"key": st(x.get("key")) or "", "label": st(x.get("label")) or st(x.get("key")) or "", "value": st(x.get("value")) or "",
+             "set": st(x.get("set")), "from": st(x.get("from")), "why": st(x.get("why")) or ""}
+        if r["key"] or r["label"]:
+            rows.append(r)
+    sj = j.get("structural")
+    structural = ({"is": sj.get("is") is True or sj.get("is") == "true", "why": st(sj.get("why"))} if isinstance(sj, dict)
+                  else {"is": sj is True, "why": None})
+    out = {
+        "summary": st(j.get("summary")) or "",
+        "settings": rows,
+        "watch": [str(w) for w in (j.get("watch") if isinstance(j.get("watch"), list) else [])[:5] if w],
+        "orientation": st(j.get("orientation")),
+        "structural": structural,
+    }
+    return out if (out["settings"] or out["summary"]) else None
+
+
+def estimate_cost(model, usage):
+    p = MODELS.get(model)
+    if not p or not usage:
+        return None
+    return round(((usage.get("input_tokens") or 0) * p["in"] + (usage.get("output_tokens") or 0) * p["out"]) / 1e6, 4)
+
+
+def ask_claude(key, model, content, max_tokens, system, url=API_DEFAULT):
+    """Plain Messages API call (no SDK). Raises RuntimeError with a readable message."""
+    body = json.dumps({"model": model, "max_tokens": max_tokens, "system": system,
+                       "messages": [{"role": "user", "content": content}]}).encode("utf-8")
+    req = urllib.request.Request(url.rstrip("/") + "/v1/messages", data=body, method="POST", headers={
+        "content-type": "application/json", "x-api-key": key, "anthropic-version": API_VERSION})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
+            j = json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read().decode("utf-8")).get("error", {}).get("message") or f"HTTP {e.code}"
+        except Exception:
+            msg = f"HTTP {e.code}"
+        if e.code == 401:
+            raise RuntimeError("Anthropic rejected the key (401). Check it in Settings.") from None
+        if e.code == 429:
+            raise RuntimeError("Rate limited by Anthropic (429). Wait a moment and try again.") from None
+        if e.code == 400 and "model" in msg.lower():
+            raise RuntimeError(f'Anthropic did not accept the model "{model}": {msg}') from None
+        raise RuntimeError(f"Anthropic answered {e.code}: {msg}") from None
+    except PermissionError:
+        raise RuntimeError("Orca blocked the request to api.anthropic.com. Allow it when Orca asks, or re-enable the plugin to see the prompt again.") from None
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"Could not reach Anthropic: {e.reason}") from None
+    except TimeoutError:
+        raise RuntimeError(f"Anthropic did not answer within {TIMEOUT_S} s") from None
+    text = "\n".join(c.get("text", "") for c in j.get("content", []) if c.get("type") == "text").strip()
+    if not text:
+        raise RuntimeError(f"Anthropic answered with no text (stop_reason {j.get('stop_reason')})")
+    return {"text": text, "usage": j.get("usage"), "model": j.get("model") or model}
+
+
+# =============================================================================
+# One analysis, start to finish (no orca calls: testable offline)
+# =============================================================================
+def gather(copy_path, plate_index=0, project_name=None):
+    """Read the exported copy -> everything the brief needs."""
+    with zipfile.ZipFile(copy_path) as zf:
+        names = {i.filename.lstrip("/"): i for i in zf.infolist()}
+        ps = {}
+        if "Metadata/project_settings.config" in names:
+            try:
+                ps = json.loads(zf.read(names["Metadata/project_settings.config"]).decode("utf-8"))
+            except ValueError:
+                ps = {}
+        ms = zf.read(names["Metadata/model_settings.config"]).decode("utf-8", "replace") if "Metadata/model_settings.config" in names else ""
+        pl = plates_from_model_settings(ms)
+        plates = pl["plates"]
+        idx = plate_index if 0 <= plate_index < len(plates) else 0
+        plate = plates[idx] if plates else None
+        only = set(plate["objects"]) if plate and len(plates) > 1 and plate["objects"] else None
+        try:
+            facts = facts_3mf(zf, only=only, names=pl["names"])
+        except Exception as e:  # a strange mesh must not stop the brief
+            facts = {"ok": False, "reason": f"{type(e).__name__}: {e}"}
+        plate_id = plate["id"] if plate else 1
+        thumb_name = pick_vision_thumb([(n, i.file_size) for n, i in names.items()], plate_id)
+        thumb = base64.b64encode(zf.read(names[thumb_name])).decode("ascii") if thumb_name else None
+    obj_ids = (plate["objects"] if plate and len(plates) > 1 else list(pl["names"]))
+    objects = [{"name": pl["names"].get(i, f"object {i}"), "extruder": pl["extruders"].get(i)} for i in obj_ids if i in pl["names"]]
+    return {"ps": ps, "facts": facts, "objects": objects, "plate": {"n": plate_id, "of": max(len(plates), 1)},
+            "thumb": thumb, "thumb_name": thumb_name, "name": project_name or os.path.basename(copy_path)}
+
+
+def flexi_for(g, designers, project_name):
+    md = (g["facts"] or {}).get("metadata") or {}
+    texts = [md.get("Title") or "", project_name or ""] + [o["name"] for o in g["objects"]] + [p.get("name") or "" for p in (g["facts"] or {}).get("parts") or []]
+    return is_flexi(texts, md.get("Designer") or "", designers)
+
+
+def build_request(g, rules, flexi, model):
+    lines = model_brief_lines(g["name"], g["facts"], g["objects"], g["ps"], g["plate"], flexi)
+    text = "\n".join(lines + ["", "Return the JSON object now."])
+    sig = json.dumps(rules, sort_keys=True)
+    ckey = hashlib.sha1("\n".join(lines + [model, g["thumb_name"] or "", PROMPT_VERSION, sig]).encode("utf-8")).hexdigest()
+    content = []
+    if g["thumb"]:
+        content.append({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": g["thumb"]}})
+    content.append({"type": "text", "text": ("Above: the plate render saved in the project.\n" if g["thumb"] else "(The project carries no plate render; go by the numbers.)\n") + text})
+    return {"lines": lines, "content": content, "key": ckey, "system": model_system(rules)}
+
+
+# =============================================================================
+# The panel
+# =============================================================================
+PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><style>
+:root{color-scheme:light dark;
+  --fg:var(--orca-fg,#1f2328);--muted:var(--orca-muted,#6b7280);--line:var(--orca-border,rgba(127,127,127,.28));
+  --bg:var(--orca-bg,#fbfbfa);--soft:rgba(127,127,127,.09);--accent:#0f8b7d;--accent-fg:#fff;
+  --go:#1a7f37;--warn:#b26a00;--stop:#c0362c;--r:6px;--s1:4px;--s2:8px;--s3:12px;--s4:16px}
+*{box-sizing:border-box}
+body{margin:0;padding:var(--s3);font:13px/1.45 var(--orca-font,system-ui,-apple-system,"Segoe UI",sans-serif);color:var(--fg);background:var(--bg)}
+h1{font-size:15px;font-weight:600;margin:0}
+.top{display:flex;align-items:center;gap:var(--s2);margin-bottom:var(--s1)}
+.top .sp{flex:1}
+.proj{color:var(--muted);font-size:12px;margin-bottom:var(--s3);overflow-wrap:anywhere}
+button{font:inherit;color:var(--fg);background:transparent;border:1px solid var(--line);border-radius:var(--r);padding:6px 12px;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-fg);font-weight:600}
+button.link{border:0!important;padding:2px 4px;color:var(--muted)!important;background:transparent!important;font-weight:400}
+button:not(.primary):not(.link){background:transparent!important;color:var(--fg)!important;border:1px solid var(--line)!important}
+button:disabled{opacity:.45;cursor:default}
+.row{display:flex;gap:var(--s2);flex-wrap:wrap;align-items:center}
+.status{margin:var(--s2) 0;color:var(--muted);font-size:12px;min-height:18px}
+.status.err{color:var(--stop)}
+.card{border:1px solid var(--line);border-radius:var(--r);padding:var(--s3);margin-top:var(--s3)}
+.summary{font-size:13px;font-weight:600;margin:0 0 var(--s1)}
+.facts{color:var(--muted);font-size:12px}
+.badge{display:inline-block;font-size:11px;padding:1px 7px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+.badge.on{border-color:var(--warn);color:var(--warn)}
+table{width:100%;border-collapse:collapse;margin-top:var(--s2)}
+td{padding:6px 4px;border-top:1px solid var(--line);vertical-align:top}
+td.ck{width:22px}
+.lab{font-weight:600}
+.key{font:11px ui-monospace,Consolas,monospace;color:var(--muted);overflow-wrap:anywhere}
+.val{white-space:nowrap;text-align:right;font-variant-numeric:tabular-nums}
+.from{color:var(--muted);text-decoration:line-through;margin-right:4px}
+.why{color:var(--muted);font-size:12px}
+tr.dim td{opacity:.6}
+h2{font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:var(--s4) 0 var(--s1)}
+ul{margin:0;padding-left:18px}
+li{margin:2px 0}
+.foot{margin-top:var(--s3);color:var(--muted);font-size:11px}
+.note{margin-top:var(--s2);font-size:12px;padding:var(--s2);border-left:3px solid var(--accent);background:var(--soft);border-radius:4px}
+.note.err{border-left-color:var(--stop)}
+label.f{display:block;font-size:12px;color:var(--muted);margin:var(--s3) 0 var(--s1)}
+input,select,textarea{font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:var(--r);padding:6px 8px;width:100%}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:0 var(--s2)}
+.hint{font-size:11px;color:var(--muted);margin-top:var(--s1)}
+[hidden]{display:none!important}
+</style></head><body>
+<div class="top"><h1>AI Settings Advisor</h1><span class="sp"></span><button class="link" id="gear" title="Settings">Settings</button></div>
+<div class="proj" id="proj">Open a project, then analyze the plate.</div>
+
+<section id="main">
+  <div class="row"><button class="primary" id="go">Analyze plate</button><button id="again" hidden>Ask again</button></div>
+  <div class="status" id="status"></div>
+  <div id="result"></div>
+</section>
+
+<section id="cfg" hidden>
+  <label class="f" for="key">Anthropic API key</label>
+  <input id="key" type="password" autocomplete="off" placeholder="sk-ant-...">
+  <div class="hint" id="keyhint"></div>
+  <div class="row" style="margin-top:8px"><button id="test">Test key</button><button class="link" id="clearkey">Remove saved key</button></div>
+  <label class="f" for="model">Model</label><select id="model"></select>
+  <h2>House rules</h2>
+  <div class="hint">Enforced in code after the answer. Leave a field blank to turn that rule off.</div>
+  <div class="grid">
+    <div><label class="f" for="infill">Infill %</label><input id="infill" inputmode="decimal"></div>
+    <div><label class="f" for="pattern">Infill pattern</label><select id="pattern"></select></div>
+    <div><label class="f" for="minLayer">Min layer height (mm)</label><input id="minLayer" inputmode="decimal"></div>
+    <div><label class="f" for="primeVolume">Prime volume (mm3)</label><input id="primeVolume" inputmode="decimal"></div>
+    <div><label class="f" for="ribLength">Tower rib length (mm)</label><input id="ribLength" inputmode="decimal"></div>
+    <div><label class="f" for="towerBrim">Tower brim (mm)</label><input id="towerBrim" inputmode="decimal"></div>
+  </div>
+  <label class="f" for="flexi">Flexi designers (one per line)</label>
+  <textarea id="flexi" rows="3"></textarea>
+  <div class="hint">Models by these designers keep their support settings. A model named Flexi or Articulated always does.</div>
+  <div class="row" style="margin-top:12px"><button class="primary" id="save">Save</button><button id="back">Back</button></div>
+  <div class="status" id="cfgstatus"></div>
+</section>
+
+<script>
+(function(){
+const $=id=>document.getElementById(id);
+let S=null, ticked={}, t0=0, timer=null;
+const esc=x=>String(x==null?'':x).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const send=(cmd,extra)=>orca.postMessage(Object.assign({cmd:cmd},extra||{}));
+
+function factsLine(f){
+  if(!f||!f.ok) return f&&f.reason?('Geometry not measured: '+f.reason):'';
+  const o=f.overhang, b=[f.size_mm.join(' x ')+' mm', o.steep_pct+'% steep overhang'];
+  if(o.flat_unsupported_pct) b.push(o.flat_unsupported_pct+'% floating underside');
+  if(f.paint&&f.paint.painted_tris) b.push('color-painted');
+  if(f.support_paint&&f.support_paint.painted_tris) b.push('painted supports');
+  return b.join(' · ');
+}
+function renderResult(){
+  const r=S.result, box=$('result');
+  if(!r){box.innerHTML='';return;}
+  const applyRows=r.rows.filter(x=>x.status==='apply');
+  let h='<div class="card"><p class="summary">'+esc(r.summary)+'</p><div class="facts">'+esc(factsLine(r.facts))+'</div>';
+  if(r.structural&&r.structural.is) h+='<div style="margin-top:6px"><span class="badge on">Structural</span> <span class="why">'+esc(r.structural.why||'')+'</span></div>';
+  h+='<table>';
+  for(const x of r.rows){
+    const can=x.status==='apply';
+    if(can && !(x.key in ticked)) ticked[x.key]=true;
+    const val=(x.from?'<span class="from">'+esc(x.from)+'</span>':'')+esc(x.value);
+    const sub=can?esc(x.why):(esc(x.why)+(x.why?' · ':'')+esc(x.reason||''));
+    h+='<tr class="'+(can?'':'dim')+'"><td class="ck">'+(can?'<input type="checkbox" data-k="'+esc(x.key)+'"'+(ticked[x.key]?' checked':'')+'>':'')+'</td>'+
+       '<td><div class="lab">'+esc(x.label)+'</div><div class="key">'+esc(x.key)+'</div><div class="why">'+sub+'</div></td><td class="val">'+val+'</td></tr>';
+  }
+  h+='</table>';
+  const n=applyRows.filter(x=>ticked[x.key]).length;
+  h+='<div class="row" style="margin-top:10px"><button class="primary" id="apply"'+(n&&!S.busy?'':' disabled')+'>Apply '+n+' to presets</button></div>';
+  if(S.applied){
+    const a=S.applied;
+    h+='<div class="note'+(a.failed.length?' err':'')+'">'+(a.applied.length?'Applied '+a.applied.length+': '+a.applied.map(x=>esc(x.key)+' = '+esc(x.to)).join(', ')+'. They are unsaved preset edits - save the preset in Orca to keep them.':'')+
+       (a.failed.length?'<br>Not applied: '+a.failed.map(x=>esc(x.key)+' ('+esc(x.reason)+')').join('; '):'')+'</div>';
+  }
+  if(r.watch&&r.watch.length) h+='<h2>Watch</h2><ul>'+r.watch.map(w=>'<li>'+esc(w)+'</li>').join('')+'</ul>';
+  if(r.orientation) h+='<h2>Orientation</h2><div>'+esc(r.orientation)+'</div>';
+  h+='<div class="foot">'+esc(r.model||'')+(r.cost!=null?' · about $'+Number(r.cost).toFixed(4):'')+(r.cached?' · from cache, free':'')+'</div></div>';
+  box.innerHTML=h;
+  box.querySelectorAll('input[type=checkbox]').forEach(c=>c.onchange=()=>{ticked[c.dataset.k]=c.checked;renderResult();});
+  const ap=$('apply'); if(ap) ap.onclick=()=>send('apply',{keys:applyRows.filter(x=>ticked[x.key]).map(x=>x.key)});
+}
+function tick(){ if(S&&S.busy){ $('status').textContent=(S.status||'Working')+' '+Math.round((Date.now()-t0)/1000)+' s'; } }
+function render(){
+  const p=S.project;
+  $('proj').textContent=p&&p.name?(p.name+(p.of>1?' · plate '+p.plate+' of '+p.of:'')):'Open a project, then analyze the plate.';
+  $('go').disabled=S.busy; $('again').hidden=!S.result; $('again').disabled=S.busy;
+  const st=$('status'); st.className='status'+(S.error?' err':'');
+  if(S.busy){ if(!timer){t0=Date.now();timer=setInterval(tick,500);} tick(); }
+  else { if(timer){clearInterval(timer);timer=null;} st.textContent=S.error||S.status||''; }
+  if(!S.settings.key_set && !S.result && !S.busy && !S.error) st.textContent='Add your Anthropic API key in Settings to start.';
+  renderResult(); fillCfg();
+}
+let cfgFilled=false;
+function fillCfg(){
+  const c=S.settings;
+  $('keyhint').textContent=c.key_set?('Using '+(c.key_source==='env'?'ANTHROPIC_API_KEY from the environment':'the saved key')+' ending in '+c.key_tail+'. Stored only on this computer, never shown again.'):'No key yet. It stays on this computer and is only sent to Anthropic.';
+  $('clearkey').hidden=c.key_source!=='saved';
+  if(cfgFilled) return; cfgFilled=true;
+  $('model').innerHTML=c.models.map(m=>'<option value="'+esc(m.id)+'">'+esc(m.label)+'</option>').join(''); $('model').value=c.model;
+  $('pattern').innerHTML=c.patterns.map(p=>'<option>'+esc(p)+'</option>').join(''); $('pattern').value=c.house.pattern;
+  for(const k of ['infill','minLayer','primeVolume','ribLength','towerBrim']) $(k).value=c.house[k]==null?'':c.house[k];
+  $('flexi').value=(c.flexi||[]).join('\n');
+}
+orca.onMessage(m=>{
+  if(!m) return;
+  if(m.type==='state'){ S=m; if(m.fresh) ticked={}; render(); }
+  else if(m.type==='cfg'){ $('cfgstatus').className='status'+(m.error?' err':''); $('cfgstatus').textContent=m.error||m.message||''; if(m.reset) cfgFilled=false; }
+});
+$('go').onclick=()=>send('analyze',{force:false});
+$('again').onclick=()=>send('analyze',{force:true});
+$('gear').onclick=()=>{$('main').hidden=true;$('cfg').hidden=false;$('cfgstatus').textContent='';};
+$('back').onclick=()=>{$('cfg').hidden=true;$('main').hidden=false;};
+$('save').onclick=()=>{
+  const house={}; for(const k of ['infill','minLayer','primeVolume','ribLength','towerBrim']) house[k]=$(k).value.trim(); house.pattern=$('pattern').value;
+  send('save_settings',{key:$('key').value.trim(),model:$('model').value,house:house,flexi:$('flexi').value.split('\n').map(s=>s.trim()).filter(Boolean)});
+  $('key').value='';
+};
+$('test').onclick=()=>{ send('test',{key:$('key').value.trim(),model:$('model').value}); $('cfgstatus').className='status'; $('cfgstatus').textContent='Testing...'; };
+$('clearkey').onclick=()=>send('clear_key');
+send('hello');
+})();
+</script></body></html>"""
+
+
+# =============================================================================
+# Applying rows to Orca's presets (worker thread only)
+# =============================================================================
+def _commit_rows(begin, rows, applied, failed):
+    """One transaction for the batch; if Orca refuses it, retry row by row so one bad value
+    does not block the rest (a failed commit leaves nothing applied, per Orca's contract)."""
+    try:
+        tx = begin()
+        for r in rows:
+            tx.set(r["key"], r["set"])
+        tx.commit()
+        applied.extend({"key": r["key"], "to": r["set"]} for r in rows)
+        return
+    except (ValueError, RuntimeError) as e:
+        if len(rows) == 1:
+            failed.append({"key": rows[0]["key"], "reason": str(e)})
+            return
+    for r in rows:
+        try:
+            tx = begin()
+            tx.set(r["key"], r["set"])
+            tx.commit()
+            applied.append({"key": r["key"], "to": r["set"]})
+        except (ValueError, RuntimeError) as e:
+            failed.append({"key": r["key"], "reason": str(e)})
+
+
+def apply_to_presets(rows, ps):
+    applied, failed = [], []
+    proc = [r for r in rows if not r.get("filament")]
+    fil = [r for r in rows if r.get("filament")]
+    if proc:
+        _commit_rows(lambda: orca.host.preset.process.begin_update(), proc, applied, failed)
+    if fil:
+        # Filament presets are shared by every slot assigned to them: edit each distinct preset once.
+        names = as_list(ps.get("filament_settings_id"))
+        done, slots = set(), []
+        for i, n in enumerate(names or ["?"]):
+            if n not in done:
+                done.add(n)
+                slots.append(i + 1)
+        for slot in slots:
+            before = len(failed)
+            _commit_rows(lambda s=slot: orca.host.preset.filament.begin_update(s), fil, applied, failed)
+            if len(failed) > before:
+                break
+        # one row per key in the report, however many presets it went into
+        seen, uniq = set(), []
+        for a in applied:
+            if a["key"] not in seen:
+                seen.add(a["key"])
+                uniq.append(a)
+        applied[:] = uniq
+    return {"applied": applied, "failed": failed}
+
+
+# =============================================================================
+# Orca capability
+# =============================================================================
+if orca is not None:
+
+    class AISettingsAdvisor(orca.script.ScriptPluginCapabilityBase):
+        panel = None
+        _q = None
+        _cancelled = False
+
+        def get_name(self):
+            return "AI Settings Advisor"
+
+        # ---- config -----------------------------------------------------------
+        def _cfg(self):
+            try:
+                c = json.loads(self.get_config() or "{}")
+            except ValueError:
+                c = {}
+            return c if isinstance(c, dict) else {}
+
+        def _key(self, c=None):
+            c = c if c is not None else self._cfg()
+            k = str(c.get("api_key") or "")
+            if k:
+                return k, "saved"
+            k = os.environ.get("ANTHROPIC_API_KEY", "")
+            return (k, "env") if k else ("", None)
+
+        def _settings_view(self):
+            c = self._cfg()
+            k, src = self._key(c)
+            R = house_conf(c.get("house"))
+            house = {x: (None if R[x] is None else _fmt_num(R[x])) for x in ("minLayer", "primeVolume", "ribLength", "towerBrim")}
+            house["infill"] = None if R["infillPct"] is None else _fmt_num(R["infillPct"])
+            house["pattern"] = R["pattern"]
+            return {"key_set": bool(k), "key_tail": k[-4:] if k else None, "key_source": src,
+                    "model": c.get("model") if c.get("model") in MODELS else MODEL_DEFAULT,
+                    "models": [{"id": i, "label": m["label"]} for i, m in MODELS.items()],
+                    "house": house, "patterns": PATTERNS, "flexi": c.get("flexiDesigners") or []}
+
+        # ---- state pushed to the page ------------------------------------------
+        def _post(self, **extra):
+            p = self.panel
+            if p is not None and p.is_open():
+                p.post(extra)
+
+        def _push(self, fresh=False):
+            st = self._state
+            self._post(type="state", fresh=fresh, busy=st["busy"], status=st["status"], error=st["error"],
+                       project=st["project"], result=st["result"], applied=st["applied"], settings=self._settings_view())
+
+        # ---- the worker ---------------------------------------------------------
+        def execute(self):
+            if self.panel is not None and self.panel.is_open():
+                self.panel.show()
+                return orca.ExecutionResult.success("AI Settings Advisor is already open.")
+            q = queue.Queue()
+            self._q = q
+            self._cancelled = False
+            self._state = {"busy": False, "status": "", "error": None, "project": None, "result": None, "applied": None, "ps": None}
+            self._storage = orca.host.plugin.storage()
+            self._work = os.path.join(self._storage, "work")
+            os.makedirs(self._work, exist_ok=True)
+            self._cache_file = os.path.join(self._storage, "answers.json")
+            try:
+                self.panel = orca.host.ui.create_dock_panel(html=PAGE, title="AI Settings Advisor", width=380, height=640,
+                                                            on_message=self._on_message, on_close=self._on_close, dock="right")
+                while True:
+                    msg = q.get()
+                    if self._cancelled or msg.get("cmd") == "close":
+                        return orca.ExecutionResult.success("AI Settings Advisor closed.")
+                    try:
+                        self._handle(msg)
+                    except Exception as e:  # keep the panel alive whatever one command does
+                        self._state.update(busy=False, error=f"{type(e).__name__}: {e}")
+                        self._push()
+            except Exception as e:
+                return orca.ExecutionResult.failure(orca.PluginResult.RecoverableError, f"AI Settings Advisor failed: {e}")
+            finally:
+                if self._q is q:
+                    self._q = None
+                self.panel = None
+
+        def on_cancelled(self):
+            self._cancelled = True
+            if self._q is not None:
+                self._q.put({"cmd": "close"})
+
+        def _on_close(self):
+            if self._q is not None:
+                self._q.put({"cmd": "close"})
+
+        # UI thread: only what must run here, then hand off to the worker.
+        def _on_message(self, msg):
+            msg = dict(msg) if isinstance(msg, dict) else {}
+            cmd = msg.get("cmd")
+            if cmd == "hello":
+                self._push()
+                return
+            if cmd == "analyze":
+                if self._state["busy"]:
+                    return
+                try:
+                    plater = orca.host.plater()
+                    model = orca.host.model()
+                    if not model.object_count():
+                        self._state.update(error="The plate is empty. Add a model first.", status="")
+                        self._push()
+                        return
+                    path = plater.project_path()
+                    name = os.path.splitext(os.path.basename(path))[0] if path else "Untitled project"
+                    plate_index = model.current_plate_index()
+                    self._state.update(busy=True, error=None, status="Reading the plate", applied=None)
+                    self._push()
+                    copy = os.path.join(self._work, "plate-copy.3mf")
+                    plater.export_3mf_copy(copy)  # UI thread only; renders the plate thumbnail
+                except Exception as e:
+                    self._state.update(busy=False, error=f"Could not read the project: {e}")
+                    self._push()
+                    return
+                msg.update(copy=copy, name=name, plate_index=plate_index)
+            if self._q is not None:
+                self._q.put(msg)
+
+        def _handle(self, msg):
+            cmd = msg.get("cmd")
+            if cmd == "analyze":
+                self._analyze(msg)
+            elif cmd == "apply":
+                self._apply(msg)
+            elif cmd == "save_settings":
+                self._save_settings(msg)
+            elif cmd == "clear_key":
+                c = self._cfg()
+                c.pop("api_key", None)
+                self.save_config(json.dumps(c))
+                self._post(type="cfg", message="Saved key removed.")
+                self._push()
+            elif cmd == "test":
+                self._test(msg)
+
+        def _load_cache(self):
+            try:
+                with open(self._cache_file, "r", encoding="utf-8") as f:
+                    j = json.load(f)
+                return j if isinstance(j, list) else []
+            except (OSError, ValueError):
+                return []
+
+        def _save_cache(self, items):
+            try:
+                with open(self._cache_file, "w", encoding="utf-8") as f:
+                    json.dump(items[-CACHE_MAX:], f)
+            except OSError:
+                pass
+
+        def _analyze(self, msg):
+            st = self._state
+            c = self._cfg()
+            key, _ = self._key(c)
+            model = c.get("model") if c.get("model") in MODELS else MODEL_DEFAULT
+            rules = house_conf(c.get("house"))
+            g = gather(msg["copy"], msg.get("plate_index") or 0, msg.get("name"))
+            st["project"] = {"name": msg.get("name"), "plate": g["plate"]["n"], "of": g["plate"]["of"]}
+            st["ps"] = g["ps"]
+            flexi = flexi_for(g, c.get("flexiDesigners") or [], msg.get("name"))
+            req = build_request(g, rules, flexi, model)
+            cache = self._load_cache()
+            hit = None if msg.get("force") else next((r for r in cache if r.get("key") == req["key"]), None)
+            if hit:
+                sug, meta = hit["suggestion"], {"model": hit.get("model"), "cost": hit.get("cost"), "cached": True}
+            else:
+                if not key:
+                    st.update(busy=False, status="", error="Add your Anthropic API key in Settings first.")
+                    self._push()
+                    return
+                st["status"] = "Asking " + MODELS[model]["label"].split(" (")[0]
+                self._push()
+                # 8000, not the ~700 the answer needs: newer models think before answering,
+                # and thinking counts against max_tokens (the Hub learned this 2026-09-22).
+                r = ask_claude(key, model, req["content"], 8000, req["system"])
+                sug = parse_suggestion(r["text"])
+                if not sug:
+                    st.update(busy=False, status="", error="The model did not answer with a settings sheet; press Ask again.")
+                    self._push()
+                    return
+                meta = {"model": r["model"], "cost": estimate_cost(model, r["usage"]), "cached": False}
+                cache = [x for x in cache if x.get("key") != req["key"]] + [{"key": req["key"], "at": time.time(), "suggestion": sug, **{k: meta[k] for k in ("model", "cost")}}]
+                self._save_cache(cache)
+            sp = g["facts"].get("support_paint", {}).get("painted_tris") if g["facts"].get("ok") else None
+            rows = plan_rows(g["ps"], sug["settings"], {"rules": rules, "flexi": flexi, "supportPaint": sp, "structural": sug["structural"]})
+            st["result"] = {**sug, "rows": rows, "facts": g["facts"] if g["facts"].get("ok") else {"ok": False, "reason": g["facts"].get("reason")}, **meta}
+            st["result"].pop("settings", None)
+            st.update(busy=False, error=None, status="")
+            self._push(fresh=True)
+
+        def _apply(self, msg):
+            st = self._state
+            if not st["result"]:
+                return
+            keys = set(msg.get("keys") or [])
+            rows = [r for r in st["result"]["rows"] if r["status"] == "apply" and r["key"] in keys]
+            if not rows:
+                return
+            st.update(busy=True, status="Applying to presets", error=None)
+            self._push()
+            rep = apply_to_presets(rows, st["ps"] or {})
+            for r in st["result"]["rows"]:
+                if any(a["key"] == r["key"] for a in rep["applied"]):
+                    r.update(status="same", reason="applied")
+            st.update(busy=False, applied=rep, status="")
+            self._push()
+
+        def _save_settings(self, msg):
+            c = self._cfg()
+            k = str(msg.get("key") or "").strip()
+            if k and not KEY_RE.match(k):
+                self._post(type="cfg", error="That does not look like an Anthropic API key (they start with sk-ant-).")
+                return
+            if k:
+                c["api_key"] = k
+            if msg.get("model") in MODELS:
+                c["model"] = msg["model"]
+            h = msg.get("house") if isinstance(msg.get("house"), dict) else {}
+            c["house"] = {x: (str(h.get(x)).strip() if h.get(x) is not None else "") for x in ("infill", "minLayer", "primeVolume", "ribLength", "towerBrim", "pattern")}
+            c["flexiDesigners"] = [str(x)[:80] for x in (msg.get("flexi") or [])][:100]
+            ok = self.save_config(json.dumps(c))
+            self._post(type="cfg", message="Saved." if ok else "", error=None if ok else "Orca could not save the settings.", reset=True)
+            self._push()
+
+        def _test(self, msg):
+            c = self._cfg()
+            k = str(msg.get("key") or "").strip() or self._key(c)[0]
+            if not k:
+                self._post(type="cfg", error="No key to test.")
+                return
+            model = msg.get("model") if msg.get("model") in MODELS else MODEL_DEFAULT
+            try:
+                r = ask_claude(k, model, "Reply with the single word OK.", 1024, "Reply with the single word OK.")
+                self._post(type="cfg", message=f"Key works ({r['model']} answered {r['text'][:20]!r}).")
+            except RuntimeError as e:
+                self._post(type="cfg", error=str(e))
+
+    @orca.plugin
+    class AISettingsAdvisorPlugin(orca.base):
+        def register_capabilities(self):
+            # One host, asked for once: the Messages API. Nothing else leaves the computer.
+            orca.request_permissions(network=["https://api.anthropic.com"])
+            orca.register_capability(AISettingsAdvisor)
