@@ -167,3 +167,63 @@ def test_resolve_target_printer():
 def test_brim_gap_matching_shop_is_quiet():
     plan = A.plan_rows(dict(PS, brim_type="auto_brim"), [{"key": "brim_object_gap", "value": "0.2 mm", "set": "0.2"}], {"rules": A.house_conf({})})
     assert not [r for r in plan if r["key"] == "brim_object_gap" and r["status"] == "blocked"]
+
+
+def _fake_template(tmp_path):
+    """A U1 'template' made from the dumpling copy: U1 printer, four U1 PLA slots, teal colors."""
+    import zipfile as Z
+    src = os.path.join(DATA, "dumpling.3mf")
+    tpl = tmp_path / "printer-template-snapmaker-u1-0-4-nozzle-.3mf"
+    with Z.ZipFile(src) as zin, Z.ZipFile(tpl, "w", Z.ZIP_DEFLATED) as zout:
+        for i in zin.infolist():
+            data = zin.read(i)
+            if i.filename == "Metadata/project_settings.config":
+                ps = json.loads(data)
+                ps.update(printer_model="Snapmaker U1", printer_settings_id="Snapmaker U1 (0.4 nozzle)",
+                          print_settings_id="0.20 Standard @Snapmaker U1 (0.4 nozzle)",
+                          nozzle_diameter=["0.4"] * 4, filament_settings_id=["Generic PLA @U1"] * 4,
+                          filament_type=["PLA"] * 4, filament_colour=["#00AE42"] * 4,
+                          outer_wall_speed="150", wall_loops="2", enable_prime_tower="1", prime_tower_width="40")
+                data = json.dumps(ps).encode()
+            zout.writestr(i, data)
+    return str(tpl)
+
+
+def test_convert_keeps_colors(tmp_path):
+    src = os.path.join(DATA, "dumpling.3mf")
+    if not os.path.exists(src):
+        return
+    tpl = _fake_template(tmp_path)
+    out = str(tmp_path / A.converted_name("dumpling", "Snapmaker U1"))
+    assert out.endswith("dumpling (U1).3mf")
+    names = ["0.20mm Standard @Snapmaker U1 (0.4 nozzle)", "0.16mm Optimal @Snapmaker U1 (0.4 nozzle)"]
+    rep = A.convert_project(src, tpl, out, names)
+    assert rep["printer"] == {"from": "Bambu Lab P2S", "to": "Snapmaker U1"} and not rep["already"]
+    assert rep["process"] == {"id": "0.20mm Standard @Snapmaker U1 (0.4 nozzle)", "how": "mm inserted"}
+    import zipfile as Z
+    with Z.ZipFile(src) as a, Z.ZipFile(out) as b:
+        sp = json.loads(a.read("Metadata/project_settings.config"))
+        op = json.loads(b.read("Metadata/project_settings.config"))
+        assert op["printer_model"] == "Snapmaker U1" and op["filament_settings_id"] == ["Generic PLA @U1"] * 4
+        assert op["filament_colour"] == [c for c in sp["filament_colour"]][:4]            # the designer's colors
+        assert op["filament_colour"] != ["#00AE42"] * 4
+        assert op["outer_wall_speed"] == "150"                                             # tuning stays the template's
+        assert op["prime_tower_width"] == sp["prime_tower_width"] and "prime_tower_width" in rep["carried"]  # geometry crosses
+        assert op["wall_loops"] == sp["wall_loops"]
+        # geometry and paint untouched, byte for byte
+        for n in a.namelist():
+            if n.startswith("3D/"):
+                assert a.read(n) == b.read(n)
+        si = b.read("Metadata/slice_info.config").decode() if "Metadata/slice_info.config" in b.namelist() else ""
+        assert "Bambu Lab P2S" not in si or 'printer_model_id" value="Snapmaker U1' in si
+    g = A.gather(out, 0, "dumpling (U1)")
+    assert g["facts"]["ok"] and g["ps"]["printer_model"] == "Snapmaker U1"
+    assert A.convert_project(out, tpl, str(tmp_path / "again.3mf"))["already"]
+
+
+def test_resolve_process_and_names():
+    assert A.resolve_process("0.20mm X", ["0.20mm X"], "")["how"] == "exact"
+    assert A.resolve_process("Odd", ["0.20mm Standard @Snapmaker U1 (0.4 nozzle)"], "Snapmaker U1 (0.4 nozzle)")["id"].startswith("0.20mm Standard")
+    assert A.template_name("Snapmaker U1 (0.4 nozzle)") == "printer-template-snapmaker-u1-0-4-nozzle.3mf"
+    assert not any(w in A.template_name("Snapmaker U1 (0.4 nozzle)") for w in ("conf", "cert", "secret"))
+    assert A.converted_name('a/b:c', "Bambu Lab X1") == "a_b_c (Bambu Lab X1).3mf"
