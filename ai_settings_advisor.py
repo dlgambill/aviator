@@ -6,7 +6,7 @@
 # name = "AI Settings Advisor"
 # description = "Measures the plate you are about to slice, asks Claude which settings it needs, and applies the ones you tick to your presets."
 # author = "Conduit Lab"
-# version = "0.1.0"
+# version = "0.2.0"
 # ///
 """AI Settings Advisor - an OrcaSlicer 2.5 plugin.
 
@@ -59,8 +59,8 @@ try:
 except ImportError:  # imported by the offline tests
     orca = None
 
-PLUGIN_VERSION = "0.1.0"
-PROMPT_VERSION = "advisor-plugin 0.1"
+PLUGIN_VERSION = "0.2.0"
+PROMPT_VERSION = "advisor-plugin 0.2"
 
 API_DEFAULT = "https://api.anthropic.com"
 API_VERSION = "2023-06-01"
