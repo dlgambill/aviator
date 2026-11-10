@@ -6,7 +6,7 @@
 # name = "AI Settings Advisor"
 # description = "Measures the plate you are about to slice, asks Claude which settings it needs, and applies the ones you tick to your presets."
 # author = "Conduit Lab"
-# version = "0.2.0"
+# version = "0.3.0"
 # ///
 """AI Settings Advisor - an OrcaSlicer 2.5 plugin.
 
@@ -59,7 +59,7 @@ try:
 except ImportError:  # imported by the offline tests
     orca = None
 
-PLUGIN_VERSION = "0.2.0"
+PLUGIN_VERSION = "0.3.0"
 PROMPT_VERSION = "advisor-plugin 0.2"
 
 API_DEFAULT = "https://api.anthropic.com"
@@ -1021,6 +1021,221 @@ def resolve_target(cfg_value, names):
     return v if v in names else ""
 
 
+# =============================================================================
+# Convert a project to the target printer, keeping the designer's colors
+# (port of the Hub's modules/u1convert.js, "Convert to U1", verified there)
+# =============================================================================
+# Orca's own printer switch resets every filament slot's color when the slot's
+# preset is replaced, so a painted Bambu model turns one color. Instead the
+# plugin writes a converted COPY and opens that:
+#   - printer and filament side from a template project saved for the target
+#     printer (captured once from Orca's own switch, kept in the plugin folder);
+#   - process side from the source, but only geometry keys the target's process
+#     profiles define, never the source printer's tuning (speeds, accelerations,
+#     temperatures, flow, retraction, cooling, gcode hooks);
+#   - filament slots keep the designer's colors; the template's presets and types
+#     stay (so temps are right for the target); a slot whose type differs is reported;
+#   - stale embedded preset members stripped, printer id in slice_info patched,
+#     object extruders past the target's slot count set to 1.
+CONVERT_PROCESS_KEYS = set("""
+adaptive_layer_height bottom_shell_layers bottom_shell_thickness bottom_solid_infill_flow_ratio
+bottom_surface_pattern bridge_acceleration bridge_angle bridge_density bridge_flow bridge_no_support
+bridge_speed brim_object_gap brim_type brim_width default_acceleration default_jerk description
+detect_narrow_internal_solid_infill detect_overhang_wall detect_thin_wall draft_shield
+elefant_foot_compensation enable_arc_fitting enable_overhang_speed enable_prime_tower enable_support
+enforce_support_layers ensure_vertical_shell_thickness exclude_object filename_format
+filter_out_gap_fill flush_into_infill flush_into_objects flush_into_support fuzzy_skin
+fuzzy_skin_point_distance fuzzy_skin_thickness gap_fill_enabled gap_fill_target gap_infill_speed
+gcode_add_line_number gcode_comments gcode_label_objects independent_support_layer_height
+infill_combination infill_direction infill_jerk infill_wall_overlap initial_layer_acceleration
+initial_layer_infill_speed initial_layer_jerk initial_layer_line_width initial_layer_print_height
+initial_layer_speed initial_layer_travel_speed inner_wall_acceleration inner_wall_jerk
+inner_wall_line_width inner_wall_speed interface_shells internal_bridge_speed
+internal_bridge_support_thickness internal_solid_infill_acceleration
+internal_solid_infill_line_width internal_solid_infill_pattern internal_solid_infill_speed
+ironing_flow ironing_spacing ironing_speed ironing_type layer_height line_width max_bridge_length
+max_travel_detour_distance min_bead_width min_feature_size min_width_top_surface
+minimum_sparse_infill_area only_one_wall_first_layer only_one_wall_top ooze_prevention
+outer_wall_acceleration outer_wall_jerk outer_wall_line_width outer_wall_speed overhang_1_4_speed
+overhang_2_4_speed overhang_3_4_speed overhang_4_4_speed overhang_speed_classic
+overhang_totally_speed post_process precise_outer_wall precise_z_height preheat_steps preheat_time
+prime_tower_brim_width prime_tower_width prime_volume print_flow_ratio print_sequence
+process_flow_support raft_contact_distance raft_expansion raft_first_layer_density
+raft_first_layer_expansion raft_layers reduce_crossing_wall reduce_infill_retraction renamed_from
+resolution role_based_wipe_speed seam_gap seam_position single_extruder_multi_material_priming
+skirt_distance skirt_height skirt_loops slice_closing_radius slicing_mode
+slowdown_for_curled_perimeters small_perimeter_speed small_perimeter_threshold smooth_coefficient
+sparse_infill_acceleration sparse_infill_density sparse_infill_line_width sparse_infill_pattern
+sparse_infill_speed spiral_mode standby_temperature_delta support_angle support_base_pattern
+support_base_pattern_spacing support_bottom_interface_spacing support_bottom_z_distance
+support_critical_regions_only support_expansion support_filament support_interface_bottom_layers
+support_interface_filament support_interface_loop_pattern support_interface_pattern
+support_interface_spacing support_interface_speed support_interface_top_layers support_line_width
+support_material_synchronize_layers support_object_xy_distance support_on_build_plate_only
+support_speed support_style support_threshold_angle support_top_z_distance support_type
+thick_bridges timelapse_type top_shell_layers top_shell_thickness top_solid_infill_flow_ratio
+top_surface_acceleration top_surface_jerk top_surface_line_width top_surface_pattern
+top_surface_speed travel_acceleration travel_jerk travel_speed tree_support_adaptive_layer_height
+tree_support_auto_brim tree_support_branch_angle tree_support_branch_diameter
+tree_support_branch_distance tree_support_brim_width tree_support_wall_count
+tree_support_with_infill wall_distribution_count wall_generator wall_infill_order wall_loops
+wall_transition_angle wall_transition_filter_deviation wall_transition_length wipe_on_loops
+wipe_speed wipe_tower_cone_angle wipe_tower_extra_rib_length wipe_tower_extra_spacing
+wipe_tower_filament wipe_tower_no_sparse_layers wipe_tower_rotation_angle wipe_tower_wall_type
+xy_contour_compensation xy_hole_compensation""".split())
+CONVERT_NEVER = set("""
+print_settings_id inherits name from version is_custom_defined compatible_printers compatible_printers_condition
+print_compatible_printers printer_settings_id printer_model printer_variant curr_bed_type default_bed_type
+different_settings_to_system wipe_tower_x wipe_tower_y flush_volumes_matrix flush_volumes_vector flush_multiplier
+filament_colour filament_type filament_settings_id extruder_clearance_height_to_lid extruder_clearance_height_to_rod
+extruder_clearance_radius bed_exclude_area printable_area printable_height
+post_process filename_format description renamed_from setting_id instantiation""".split())
+CONVERT_TUNING_RE = re.compile(r"speed|accel|jerk|temperature|_delta$|timelapse|exclude_object|arc_fitting|ooze|flow|pressure|retract|z_hop|fan|cooling|slow_down|standby|gcode|travel|wipe|overhang_[0-9]|precise|resonance|smooth|junction|max_volumetric|extruder_clearance|spiral|role_base")
+CONVERT_SLOT_KEYS = ("support_filament", "support_interface_filament")
+_PS, _MS, _SI = "Metadata/project_settings.config", "Metadata/model_settings.config", "Metadata/slice_info.config"
+_STALE_RE = re.compile(r"^Metadata/(machine_settings_|process_settings_|filament_settings_).*\.config$")
+
+
+def resolve_process(wanted, names, printer_id):
+    """Which installed process preset the template's id means: exact, then '0.20 X' -> '0.20mm X',
+    then a Standard preset for this printer and nozzle."""
+    wanted = str(wanted or "")
+    if not names:
+        return {"id": wanted, "how": "kept (no preset list)"}
+    if wanted in names:
+        return {"id": wanted, "how": "exact"}
+    mm = re.sub(r"^(\d+\.\d+)\s", r"\1mm ", wanted)
+    if mm in names:
+        return {"id": mm, "how": "mm inserted"}
+    nozzle = (re.search(r"\(([\d.]+) nozzle\)", printer_id or "") or [None, None])[1]
+    model = re.sub(r" \(.*$", "", str(printer_id or ""))
+    cand = next((n for n in names if "Standard" in n and "@" + model in n and (not nozzle or f"({nozzle} nozzle)" in n)), None)
+    return {"id": cand, "how": "closest installed"} if cand else {"id": wanted, "how": "not installed"}
+
+
+def _read_ps(zf, what):
+    if _PS not in zf.namelist():
+        raise ValueError(what + " is not a project 3MF (no project_settings.config)")
+    try:
+        return json.loads(zf.read(_PS).decode("utf-8"))
+    except ValueError:
+        raise ValueError(what + "'s project_settings.config is not valid JSON") from None
+
+
+def project_printer(path):
+    with zipfile.ZipFile(path) as zf:
+        ps = _read_ps(zf, "the file")
+    return str(ps.get("printer_model") or ""), str(ps.get("printer_settings_id") or "")
+
+
+def convert_project(src_path, tpl_path, out_path, process_names=None):
+    """Write a copy of src converted to the template's printer. Returns a report dict."""
+    with zipfile.ZipFile(src_path) as src, zipfile.ZipFile(tpl_path) as tpl:
+        sp, tp0 = _read_ps(src, "the project"), _read_ps(tpl, "the printer template")
+        target = str(tp0.get("printer_model") or "")
+        if not target:
+            raise ValueError("the printer template has no printer_model")
+        frm = str(sp.get("printer_model") or sp.get("printer_settings_id") or "unknown printer")
+        if str(sp.get("printer_model") or "") == target:
+            return {"already": True, "printer": {"from": frm, "to": target}}
+        slots = max(len(as_list(tp0.get("nozzle_diameter"))), len(as_list(tp0.get("filament_settings_id"))), 1)
+        tp = json.loads(json.dumps(tp0))
+        for k, v in list(tp.items()):  # every filament array covers every slot (repeat the last)
+            if k.startswith("filament_") and isinstance(v, list) and 0 < len(v) < slots:
+                tp[k] = v + [v[-1]] * (slots - len(v))
+        out = dict(tp)
+        carried, skipped = [], []
+        for k in sp:
+            if k in CONVERT_NEVER or k not in CONVERT_PROCESS_KEYS or CONVERT_TUNING_RE.search(k):
+                continue
+            if k not in tp:
+                skipped.append(k)
+                continue
+            if json.dumps(tp[k]) != json.dumps(sp[k]):
+                carried.append(k)
+            out[k] = sp[k]
+        notes = []
+        for k in CONVERT_SLOT_KEYS:
+            try:
+                if int(str(out.get(k, "0"))) > slots:
+                    notes.append(f"{k} was filament {out[k]}, set to default")
+                    out[k] = "0"
+            except ValueError:
+                pass
+        colors = [c.strip() for c in as_list(sp.get("filament_colour")) if c.strip()]
+        types = [t.strip() for t in as_list(sp.get("filament_type"))]
+        over = len(colors) if len(colors) > slots else 0
+        if colors:
+            c = colors[:slots]
+            out["filament_colour"] = c + [c[-1]] * (slots - len(c))
+        tt = as_list(tp.get("filament_type"))
+        mismatched = []
+        for i, t in enumerate(types[: min(slots, len(colors) or len(types))]):
+            mine = str(tt[i] if i < len(tt) else (tt[-1] if tt else ""))
+            if t and mine and t.upper() != mine.upper():
+                mismatched.append({"slot": i + 1, "was": t, "now": mine})
+        out["different_settings_to_system"] = [";".join(sorted(carried))] + [""] * (slots + 1)
+        proc = resolve_process(tp.get("print_settings_id"), process_names, tp.get("printer_settings_id"))
+        out["print_settings_id"] = proc["id"]
+        changed, remapped = [], 0
+        with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as dst:
+            for info in src.infolist():
+                name = info.filename
+                if _STALE_RE.match(name):
+                    changed.append("stripped " + name)
+                    continue
+                data = src.read(info)
+                if name == _PS:
+                    data = json.dumps(out, indent=4).encode("utf-8")
+                elif name == _SI:
+                    xml = data.decode("utf-8", "replace")
+                    patched = re.sub(r'(<(?:header_item|metadata) key="printer_model_id" value=")[^"]*(")', lambda m: m.group(1) + target + m.group(2), xml)
+                    if patched != xml:
+                        changed.append("printer id in slice_info set to " + target)
+                    data = patched.encode("utf-8")
+                elif name == _MS:
+                    xml = data.decode("utf-8", "replace")
+
+                    def fix(m):
+                        nonlocal remapped
+                        n = int(m.group(2))
+                        if 1 <= n <= slots:
+                            return m.group(0)
+                        remapped += 1
+                        return m.group(1) + "1" + m.group(3)
+                    patched = re.sub(r'(<metadata key="extruder" value=")(\d+)("\s*/>)', fix, xml)
+                    if remapped:
+                        changed.append(f"{remapped} object extruder{'s' if remapped != 1 else ''} above {slots} set to 1")
+                    data = patched.encode("utf-8")
+                dst.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED)
+    return {"already": False, "printer": {"from": frm, "to": target}, "process": proc, "carried": sorted(carried),
+            "skipped": sorted(skipped), "colors": out.get("filament_colour") if colors else [], "mismatched": mismatched,
+            "over": over, "remapped": remapped, "notes": notes, "changed": changed, "slots": slots}
+
+
+def template_name(target):
+    """Plugin-folder file name of the printer template (no 'conf', 'cert' or 'secret' in it)."""
+    return "printer-template-" + (re.sub(r"[^a-z0-9]+", "-", str(target).lower()).strip("-") or "target") + ".3mf"
+
+
+def converted_name(project_name, target_model):
+    short = re.sub(r"^Snapmaker\s+", "", str(target_model or "converted")).strip() or "converted"
+    return re.sub(r'[<>:"/\\|?*]+', "_", f"{project_name} ({short}).3mf")
+
+
+def orca_exe():
+    """Path of the running slicer (the plugin lives inside it)."""
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(32768)
+        if ctypes.windll.kernel32.GetModuleFileNameW(None, buf, 32768):
+            return buf.value
+    except Exception:
+        pass
+    import sys
+    return sys.executable
+
+
 def flexi_for(g, designers, project_name):
     md = (g["facts"] or {}).get("metadata") or {}
     texts = [md.get("Title") or "", project_name or ""] + [o["name"] for o in g["objects"]] + [p.get("name") or "" for p in (g["facts"] or {}).get("parts") or []]
@@ -1104,7 +1319,8 @@ input,select,textarea{font:inherit;color:var(--fg);background:var(--bg);border:1
   <div class="row" style="margin-top:8px"><button id="test">Test key</button><button class="link" id="clearkey">Remove saved key</button></div>
   <label class="f" for="model">Model</label><select id="model"></select>
   <label class="f" for="target">Target printer</label><select id="target"></select>
-  <div class="hint">Analyze switches Orca to this printer first, so the answer is for the machine you print on.</div>
+  <div class="hint">A project set up for another printer is converted to this one first (a copy, keeping its colors), so the answer is for the machine you print on.</div>
+  <div class="row" style="margin-top:6px"><button id="reftpl">Refresh printer template</button></div>
   <h2>House rules</h2>
   <div class="hint">Enforced in code after the answer. Leave a field blank to turn that rule off.</div>
   <div class="grid">
@@ -1141,9 +1357,9 @@ function factsLine(f){
 }
 function renderResult(){
   const r=S.result, box=$('result');
-  if(!r){box.innerHTML='';return;}
+  if(!r){box.innerHTML=convNote();return;}
   const applyRows=r.rows.filter(x=>x.status==='apply');
-  let h='<div class="card"><p class="summary">'+esc(r.summary)+'</p><div class="facts">'+esc(factsLine(r.facts))+'</div>';
+  let h=convNote()+'<div class="card"><p class="summary">'+esc(r.summary)+'</p><div class="facts">'+esc(factsLine(r.facts))+'</div>';
   if(r.structural&&r.structural.is) h+='<div style="margin-top:6px"><span class="badge on">Structural</span> <span class="why">'+esc(r.structural.why||'')+'</span></div>';
   h+='<table>';
   for(const x of r.rows){
@@ -1168,6 +1384,13 @@ function renderResult(){
   box.innerHTML=h;
   box.querySelectorAll('input[type=checkbox]').forEach(c=>c.onchange=()=>{ticked[c.dataset.k]=c.checked;renderResult();});
   const ap=$('apply'); if(ap) ap.onclick=()=>send('apply',{keys:applyRows.filter(x=>ticked[x.key]).map(x=>x.key)});
+}
+function convNote(){
+  const c=S&&S.convert; if(!c||c.already) return '';
+  let t='Converted a copy from '+esc(c.printer.from)+' to '+esc(c.printer.to)+(c.colors&&c.colors.length?', keeping the project\'s '+c.colors.length+' slot colors':'')+'.';
+  if(c.mismatched&&c.mismatched.length) t+=' Filament type changed: '+c.mismatched.map(x=>'slot '+x.slot+' '+esc(x.was)+' to '+esc(x.now)).join(', ')+'.';
+  if(c.over) t+=' The project used '+c.over+' colors; only the first '+c.slots+' fit.';
+  return '<div class="note">'+t+' It opened as a new project; use Save As to keep it with your models.</div>';
 }
 function tick(){ if(S&&S.busy){ $('status').textContent=(S.status||'Working')+' '+Math.round((Date.now()-t0)/1000)+' s'; } }
 function render(){
@@ -1195,7 +1418,7 @@ function fillCfg(){
 orca.onMessage(m=>{
   if(!m) return;
   if(m.type==='state'){ S=m; if(m.fresh) ticked={}; render(); }
-  else if(m.type==='reanalyze'){ send('analyze',{force:!!m.force,switched:true}); }
+  else if(m.type==='reanalyze'){ send('analyze',{force:!!m.force,switched:true,capture:!!m.capture,original:m.original||null,name:m.name||null}); }
   else if(m.type==='cfg'){ $('cfgstatus').className='status'+(m.error?' err':''); $('cfgstatus').textContent=m.error||m.message||''; if(m.reset) cfgFilled=false; }
 });
 $('go').onclick=()=>send('analyze',{force:false});
@@ -1210,6 +1433,7 @@ $('save').onclick=()=>{
 };
 $('test').onclick=()=>{ send('test',{key:$('key').value.trim(),model:$('model').value}); $('cfgstatus').className='status'; $('cfgstatus').textContent='Testing...'; };
 $('clearkey').onclick=()=>send('clear_key');
+$('reftpl').onclick=()=>send('refresh_template');
 send('hello');
 })();
 </script></body></html>"""
@@ -1323,7 +1547,8 @@ if orca is not None:
         def _push(self, fresh=False):
             st = self._state
             self._post(type="state", fresh=fresh, busy=st["busy"], status=st["status"], error=st["error"],
-                       project=st["project"], result=st["result"], applied=st["applied"], settings=self._settings_view())
+                       project=st["project"], result=st["result"], applied=st["applied"], convert=st.get("convert"),
+                       settings=self._settings_view())
 
         # ---- the worker ---------------------------------------------------------
         def execute(self):
@@ -1334,7 +1559,9 @@ if orca is not None:
             self._q = q
             self._cancelled = False
             self._state = {"busy": False, "status": "", "error": None, "project": None, "result": None, "applied": None, "ps": None}
-            self._printer_names, self._active_printer = [], None
+            self._printer_names, self._active_printer, self._process_names = [], None, []
+            self._pending_open = None
+            self._state["convert"] = None
             self._storage = orca.host.plugin.storage()
             self._work = os.path.join(self._storage, "work")
             os.makedirs(self._work, exist_ok=True)
@@ -1389,14 +1616,28 @@ if orca is not None:
                     path = plater.project_path()
                     name = os.path.splitext(os.path.basename(path))[0] if path else "Untitled project"
                     plate_index = model.current_plate_index()
-                    # Switch to the target printer first (on the worker: Orca's normal preset flow can
-                    # ask about unsaved changes). The worker asks the page to send analyze again,
-                    # because the copy has to be written here, on the UI thread, after the switch.
                     target = resolve_target(self._cfg().get("targetPrinter"), self._printer_names)
+                    tpl = os.path.join(self._storage, template_name(target)) if target else None
+                    if msg.get("capture"):
+                        # Step 2 of a first conversion: Orca has switched to the target, so this
+                        # project is now a clean template for it. The model's own colors were
+                        # saved before the switch (msg["original"]) and are converted from there.
+                        plater.export_3mf_copy(tpl)
+                        self._q.put({"cmd": "convert", "src": msg["original"], "tpl": tpl, "name": msg.get("name") or name, "target": target})
+                        return
                     if target and self._active_printer != target and not msg.get("switched"):
-                        self._state.update(busy=True, error=None, status="Switching the printer to " + target, applied=None)
+                        # Not set up for the target printer. Orca's own switch would reset every slot's
+                        # color, so convert a copy instead (Convert to U1) and open that.
+                        original = os.path.join(self._work, "original.3mf")
+                        self._state.update(busy=True, error=None, status="Converting a copy to " + target, applied=None)
                         self._push()
-                        self._q.put({"cmd": "switch_printer", "target": target, "force": bool(msg.get("force"))})
+                        plater.export_3mf_copy(original)
+                        if os.path.exists(tpl) and not self._cfg().get("refreshTemplate"):
+                            self._q.put({"cmd": "convert", "src": original, "tpl": tpl, "name": name, "target": target})
+                        else:
+                            # No template for this printer yet: let Orca switch once (it may ask about
+                            # unsaved changes), capture the result as the template, then convert.
+                            self._q.put({"cmd": "switch_printer", "target": target, "capture": True, "original": original, "name": name})
                         return
                     self._state.update(busy=True, error=None, status="Reading the plate", applied=None)
                     self._push()
@@ -1415,6 +1656,7 @@ if orca is not None:
                 b = orca.host.preset_bundle()
                 self._printer_names = [n for n in b.printers.preset_names() if n]
                 self._active_printer = b.printers.selected_preset_name()
+                self._process_names = [n for n in b.prints.preset_names() if n]
             except Exception:
                 self._printer_names = getattr(self, "_printer_names", [])
                 self._active_printer = getattr(self, "_active_printer", None)
@@ -1435,13 +1677,59 @@ if orca is not None:
                 st.update(busy=False, status="", error=f"Orca does not offer {msg['target']} here ({e}). Check Target printer in Settings.")
                 self._push()
                 return
-            st.update(status="Switched to " + msg["target"] + ". Reading the plate")
+            st.update(status="Switched to " + msg["target"] + ". Saving it as the printer template")
             self._push()
-            self._post(type="reanalyze", force=msg.get("force", False))
+            self._post(type="reanalyze", force=msg.get("force", False), capture=bool(msg.get("capture")),
+                       original=msg.get("original"), name=msg.get("name"))
+
+        def _convert(self, msg):
+            st = self._state
+            out_dir = os.path.join(self._storage, "converted")
+            os.makedirs(out_dir, exist_ok=True)
+            try:
+                model_name = project_printer(msg["tpl"])[0]
+                out = os.path.join(out_dir, converted_name(msg.get("name") or "project", model_name))
+                rep = convert_project(msg["src"], msg["tpl"], out, getattr(self, "_process_names", None))
+            except Exception as e:
+                st.update(busy=False, status="", error=f"Could not convert the project: {e}")
+                self._push()
+                return
+            if rep.get("already"):
+                st.update(busy=False, status="", error=None)
+                self._push()
+                return
+            c = self._cfg()
+            if c.get("refreshTemplate"):
+                c.pop("refreshTemplate", None)
+                self.save_config(json.dumps(c))
+            st["convert"] = rep
+            st["status"] = f"Opening the {rep['printer']['to']} copy with the project's colors"
+            self._push()
+            self._pending_open = out
+            try:
+                import subprocess
+                # --single-instance hands the file to this running Orca instead of a new window.
+                subprocess.Popen([orca_exe(), "--single-instance", out], close_fds=True)
+            except Exception as e:
+                self._pending_open = None
+                st.update(busy=False, status="", error=f"Converted, but could not open it ({e}). Open it with File > Open: {out}")
+                self._push()
+
+        def on_lifecycle_event(self, event, ctx):
+            # The converted copy finished loading: analyze it (it is on the target printer now).
+            try:
+                if event == orca.LifecycleEvent.ProjectOpened and getattr(self, "_pending_open", None):
+                    self._pending_open = None
+                    self._state.update(busy=False, status="")
+                    self._post(type="reanalyze", force=False)
+            except Exception:
+                pass
 
         def _handle(self, msg):
             cmd = msg.get("cmd")
-            if cmd == "switch_printer":
+            if cmd == "convert":
+                self._convert(msg)
+            elif cmd == "switch_printer":
                 self._switch_printer(msg)
             elif cmd == "analyze":
                 self._analyze(msg)
@@ -1457,6 +1745,11 @@ if orca is not None:
                 self._push()
             elif cmd == "test":
                 self._test(msg)
+            elif cmd == "refresh_template":
+                c = self._cfg()
+                c["refreshTemplate"] = True
+                self.save_config(json.dumps(c))
+                self._post(type="cfg", message="The next conversion lets Orca switch printers once and saves a fresh template.")
 
         def _load_cache(self):
             try:
