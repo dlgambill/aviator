@@ -6,7 +6,8 @@ It's the same idea as U1 Print Hub's "AI suggest" button, moved into the slicer 
 
 ## What it does
 
-1. **Analyze plate** first switches Orca to your target printer (the Snapmaker U1 0.4 by default; change it in Settings), then saves a copy of your open project (unsaved changes included) into the plugin's own folder. Your project file is never touched.
+1. If the project was set up for a different printer, **Analyze plate** first makes a converted copy for your target printer (the Snapmaker U1 0.4 by default; change it in Settings). It keeps the designer's colors, walls, infill, supports and prime tower, takes the printer's own speeds and temperatures, and opens the copy in Orca. The first time, Orca switches printers once so the plugin can save a template for it.
+2. **Analyze plate** saves a copy of your open project (unsaved changes included) into the plugin's own folder. Your project file is never touched.
 2. It measures the plate: size, the tallest part against its base, how much of the surface overhangs, floating undersides, bed contact, painted colors and painted supports.
 3. It sends a short summary of that, the plate picture Orca renders, your current settings and the filament in each slot to Claude using your own API key. The model file itself is never sent.
 4. You get back a settings sheet with a reason for each change, plus anything to watch for and orientation tips. Speeds are always reviewed against the model and the filament's flow limit.
