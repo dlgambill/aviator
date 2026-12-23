@@ -157,14 +157,16 @@ aviator-companion config set preset farm            # a ready-made set of house 
 
 `apply` reuses the answer `analyze` got, so the second step costs nothing.
 
-**STL and STEP files.** The companion can ask your slicer's own command line to make a project from a model file. Export your printer, process and filament presets from the slicer as `.json` files once, then:
+**STL and STEP files.** The companion can ask a slicer's own command line to make a project from a model file. Tell it once which printer, process and filament presets to use, by the name your slicer shows or by the preset's `.json` file:
 
 ```
-aviator-companion config set-presets --machine printer.json --process process.json --filament pla.json
+aviator-companion config set-presets --machine "My U1" --process "0.20mm Standard @Snapmaker U1 (0.4 nozzle)" --filament "My PLA"
 aviator-companion fly "part.step"
 ```
 
-Close the slicer first: a running slicer can swallow the request. If that does not work for your slicer, save the model as a project in the slicer and fly the `.3mf`.
+- A preset you saved yourself only stores what you changed, plus the name of the preset it builds on. The slicer's command line can't follow that chain, so Aviator does: it looks the chain up in the slicer's own folders (your presets, the system presets, the profiles the slicer ships with) and hands the command line complete copies.
+- The slicer runs in a temporary folder of Aviator's own, so its log file (`00000.log`) never lands in your folder. When it refuses, the companion reads the reason from that log and tells you in plain words, for example "the process preset is not made for this printer", or that the file was saved by a newer slicer version than the command line understands.
+- **If the slicer's command line crashes** (Snapmaker Orca 2.4.2's does on every model import), Aviator tries another installed slicer's command line with the same complete presets. It keeps that project only if it kept every one of your preset's settings, and the project is still opened in your own slicer. If no other slicer can do that, Aviator tells you to open the model in your slicer, save it as a project (`.3mf`) and fly that. Saving a project yourself always works and is the most reliable path.
 
 ### Settings and keys
 
