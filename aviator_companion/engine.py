@@ -44,7 +44,16 @@ def preset_index(c, sl, presets):
     return P.Index(roots)
 
 
-def prepare(path, c, cfg_path=None, presets=None, exe=None, on_status=None):
+def _clear_to_run(exe, label, confirm):
+    """Before running a slicer's command line: if that slicer is open, ask (confirm(message) -> bool).
+    Without a way to ask, stop with the warning. True = go ahead."""
+    if slicers.running(exe) is not True:
+        return True
+    msg = slicers.OPEN_WARNING.format(label=label)
+    return bool(confirm and confirm(msg))
+
+
+def prepare(path, c, cfg_path=None, presets=None, exe=None, on_status=None, confirm=None):
     """(the 3MF to analyze, notes) for path. A 3MF is used as it is. An STL / STEP / OBJ is turned
     into a project with the slicer's command line, given complete copies of the configured presets.
     If that slicer's command line crashes, another installed slicer may build the project, but only
@@ -75,6 +84,8 @@ def prepare(path, c, cfg_path=None, presets=None, exe=None, on_status=None):
     out = os.path.join(work, core.safe_name(project_name(path)) + ".3mf")
     with tempfile.TemporaryDirectory(prefix="aviator-presets-", dir=work) as pdir:
         files = P.write_set(flat, pdir)
+        if not _clear_to_run(sl["path"], sl_label, confirm):
+            raise FlightError(slicers.OPEN_WARNING.format(label=sl_label) + " Then fly again.")
         say(f"Making a project from {model} with {sl_label}")
         try:
             return slicers.import_model(sl["path"], path, out, files), {"flavor": sl.get("flavor"), "built_by": sl["path"]}
@@ -86,7 +97,10 @@ def prepare(path, c, cfg_path=None, presets=None, exe=None, on_status=None):
         # the same complete presets; it is kept only if nothing was lost on the way.
         tried = []
         for other in slicers.detect():
-            if other["path"] == sl["path"]:
+            if slicers.same_program(other["path"], sl["path"]):
+                continue
+            if not _clear_to_run(other["path"], other["label"], confirm):
+                tried.append(f"{other['label']} (skipped: it is open)")
                 continue
             say(f"{sl_label}'s command line crashed; trying {other['label']}")
             try:
@@ -110,12 +124,12 @@ def prepare(path, c, cfg_path=None, presets=None, exe=None, on_status=None):
                       + " " + OPEN_AND_SAVE.format(model=model, slicer=sl_label))
 
 
-def analyze(path, c, plate=0, fresh=False, reuse_file=None, cfg_path=None, on_status=None, env=None):
+def analyze(path, c, plate=0, fresh=False, reuse_file=None, cfg_path=None, on_status=None, env=None, confirm=None):
     """Run Flight on path. Returns the flight dict the command line and the window show:
     result (the settings sheet), repeat (a saved copy of this model, if any) and what apply needs."""
     say = on_status or (lambda s: None)
     env = os.environ if env is None else env
-    src, made = prepare(path, c, cfg_path, on_status=say)
+    src, made = prepare(path, c, cfg_path, on_status=say, confirm=confirm)
     name = project_name(path)
     say("Measuring the model")
     try:

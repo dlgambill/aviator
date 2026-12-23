@@ -99,9 +99,21 @@ class App:
         self.saved_path = None
         fresh = self.fresh.get()
 
+        def confirm(msg):
+            """From the worker: ask on the window's thread and wait for the answer."""
+            box = {"done": threading.Event(), "yes": False}
+
+            def ask():
+                box["yes"] = messagebox.askyesno("Aviator", msg + "\n\nHave you saved your work there? Go on?", icon="warning")
+                box["done"].set()
+            self.ui(ask)
+            box["done"].wait()
+            return box["yes"]
+
         def work():
             try:
-                f = engine.analyze(path, self.c, fresh=fresh, reuse_file=reuse_file, cfg_path=self.cfg_path, on_status=self.set_status)
+                f = engine.analyze(path, self.c, fresh=fresh, reuse_file=reuse_file, cfg_path=self.cfg_path,
+                                   on_status=self.set_status, confirm=confirm)
                 self.ui(self.show, f)
             except (engine.FlightError, ValueError, OSError) as e:
                 self.ui(self.failed, str(e))

@@ -193,12 +193,24 @@ def filter_rows(rows, flavor, ps):
     return kept, dropped
 
 
+def same_program(a, b):
+    """True when two slicer paths name the same program: on Windows "C:/Program Files/X.exe" and
+    "c:\\program files\\x.exe" are one file."""
+    if not a or not b:
+        return False
+    a, b = str(a), str(b)
+    if a.startswith("flatpak:") or b.startswith("flatpak:"):
+        return a == b
+    windowsy = "\\" in a + b or re.match(r"^[A-Za-z]:", a) or re.match(r"^[A-Za-z]:", b)
+    pm = ntpath if windowsy else posixpath
+    return pm.normcase(pm.normpath(a)).rstrip("\\/") == pm.normcase(pm.normpath(b)).rstrip("\\/")
+
+
 # ---- finding installed slicers ---------------------------------------------------------------
 def _win_roots(env):
     pm = ntpath
     roots = [env.get("ProgramFiles"), env.get("ProgramW6432"), env.get("ProgramFiles(x86)"),
-             pm.join(env.get("LOCALAPPDATA") or "", "Programs") if env.get("LOCALAPPDATA") else None,
-             "C:\\Program Files"]
+             pm.join(env.get("LOCALAPPDATA") or "", "Programs") if env.get("LOCALAPPDATA") else None] + SYSTEM_ROOTS["win"]
     out = []
     for r in roots:
         if r and r not in out:
@@ -206,16 +218,27 @@ def _win_roots(env):
     return out
 
 
-def detect(env=None, platform=None, exists=os.path.exists, which=shutil.which, globber=glob.glob, home=None):
+# Fixed system folders searched besides the ones the environment names (tests point these elsewhere).
+SYSTEM_ROOTS = {"win": ["C:\\Program Files"], "mac": ["/Applications"], "flatpak": ["/var/lib/flatpak/app"]}
+
+
+def _which(name):
+    return shutil.which(name)
+
+
+def detect(env=None, platform=None, exists=None, which=None, globber=None, home=None):
     """Installed slicers: [{"flavor", "label", "path"}], plugin-less flavors first."""
     env = os.environ if env is None else env
+    exists = exists or os.path.exists
+    which = which or _which
+    globber = globber or glob.glob
     osk = os_key(platform)
     home = home or os.path.expanduser("~")
     pm = path_module(platform)
     found = []
 
     def add(fl, p):
-        if p and not any(x["path"] == p for x in found):
+        if p and not any(same_program(x["path"], p) for x in found):
             found.append({"flavor": fl, "label": FLAVORS[fl]["label"], "path": p})
     for fl in ORDER:
         f = FLAVORS[fl]
@@ -226,7 +249,7 @@ def detect(env=None, platform=None, exists=os.path.exists, which=shutil.which, g
                     if exists(p):
                         add(fl, p)
         elif osk == "mac":
-            for root in ("/Applications", pm.join(home, "Applications")):
+            for root in SYSTEM_ROOTS["mac"] + [pm.join(home, "Applications")]:
                 for app in f["exe"]["mac"]:
                     p = pm.join(root, app)
                     if exists(p):
@@ -240,7 +263,7 @@ def detect(env=None, platform=None, exists=os.path.exists, which=shutil.which, g
                 for p in sorted(globber(pm.join(d, f["appimage"]))):
                     add(fl, p)
             if f.get("flatpak"):
-                for base in ("/var/lib/flatpak/app", pm.join(home, ".local/share/flatpak/app")):
+                for base in SYSTEM_ROOTS["flatpak"] + [pm.join(home, ".local/share/flatpak/app")]:
                     if exists(pm.join(base, f["flatpak"])):
                         add(fl, "flatpak:" + f["flatpak"])
     return found
@@ -312,9 +335,12 @@ def import_command(exe, model, out_3mf, presets, platform=None):
     return argv + ["--export-3mf", str(out_3mf), str(model)]
 
 
-# Windows reports a crashed program through an NTSTATUS exit code (0xC0000005 access violation,
-# 0xC0000409 stack buffer overrun, 0x80000003 breakpoint, ...); POSIX through a negative code (the
-# signal), or 128 + the signal when a wrapper such as flatpak passes it on.
+# Windows reports a crashed program through an NTSTATUS exit code whose top four bits are 0xC
+# (0xC0000005 access violation, 0xC0000409 stack buffer overrun, ...) or the breakpoint code
+# 0x80000003. Orca's own refusals are small negative numbers (-24 "file version not supported",
+# -17 "process not compatible"), which Windows hands over as 0xFFFFFFE8, 0xFFFFFFEF: those are
+# errors, not crashes. POSIX reports a crash as a negative code (the signal), or 128 + the signal
+# when a wrapper such as flatpak passes it on.
 _CRASH_SIGNALS = {4, 6, 7, 8, 11}   # SIGILL, SIGABRT, SIGBUS, SIGFPE, SIGSEGV
 
 
@@ -323,8 +349,33 @@ def is_crash(returncode, platform=None):
         return False
     if os_key(platform) == "win":
         u = returncode & 0xFFFFFFFF
-        return u >= 0xC0000000 or u == 0x80000003
+        return (u & 0xF0000000) == 0xC0000000 or u == 0x80000003
     return returncode < 0 or (returncode - 128) in _CRASH_SIGNALS
+
+
+def signed_code(returncode, platform=None):
+    """The exit code as the program meant it: Windows' 0xFFFFFFE8 is -24, POSIX's 232 is -24."""
+    if returncode is None:
+        return None
+    if os_key(platform) == "win":
+        u = returncode & 0xFFFFFFFF
+        return u - (1 << 32) if u >= (1 << 31) else u
+    return returncode - 256 if 128 < returncode < 256 and (returncode - 128) not in _CRASH_SIGNALS else returncode
+
+
+# OrcaSlicer's command line exit codes (src/libslic3r/Utils.hpp, 2.4.2), for when its log says nothing.
+CLI_CODES = {
+    -3: ("error", "The slicer could not find one of the files it was given."),
+    -5: ("error", "The slicer could not read one of the preset files."),
+    -6: ("error", "The slicer could not read the model file."),
+    -15: ("error", "The slicer refused the printer for this project."),
+    -16: ("error", "The slicer refused the printer for this project."),
+    -17: ("error", "The process preset is not made for this printer. Pick a process preset of the same printer."),
+    -21: ("error", "The slicer could not arrange the model on the plate (is it larger than the bed?)."),
+    -24: ("version", "The file was saved by a newer slicer than this slicer's command line understands. Update the "
+                     "slicer to the version that saved it, or open the file in that newer slicer and save it as a "
+                     "project, then fly the project."),
+}
 
 
 _GENERIC = re.compile(r"found error, exit|^\s*$|^run:? *$", re.I)
@@ -402,13 +453,72 @@ def import_model(exe, model, out_3mf, presets, run=subprocess.run, timeout=300, 
     if os.path.exists(out_3mf):
         os.remove(out_3mf)   # a half-written project is not one
     if is_crash(r.returncode, platform):
-        raise ImportFailed("crash", f"{label}'s command line crashed (exit code {r.returncode:#x}) while making a project "
-                           "from the model.", said.strip()[-400:])
+        raise ImportFailed("crash", f"{label}'s command line crashed (exit code {r.returncode & 0xFFFFFFFF:#x}) while making a project "
+                           f"from the model. If {label} is open, check that it is still running and save your work.",
+                           said.strip()[-400:])
+    code = signed_code(r.returncode, platform)
     kind, msg, words = failure_reason(said)
+    if not kind and code in CLI_CODES:
+        kind, msg = CLI_CODES[code]
     if kind:
         raise ImportFailed(kind, f"{label} could not make a project from the model: {msg}" + (f"\nThe slicer said: {words}" if words else ""), words)
     if r.returncode == 0:
         # Exit 0 and no file: an open copy of the slicer can take the request over.
         raise ImportFailed("error", f"{label} finished without writing a project. If it is open, close it and try again.", words)
-    raise ImportFailed("error", f"{label} could not make a project from the model (exit code {r.returncode})."
+    raise ImportFailed("error", f"{label} could not make a project from the model (exit code {code})."
                        + (f"\nThe slicer said: {words}" if words else ""), words)
+
+
+# ---- is that slicer open right now? ----------------------------------------------------------
+# On Danny's computer an open Snapmaker Orca window closed a few minutes after the companion ran
+# that slicer's command line. It is not proven that the two are linked, so until it is ruled out
+# the companion asks before running a slicer's command line while the same slicer is open.
+def _program_name(exe):
+    if exe.startswith("flatpak:"):
+        return exe[8:]
+    base = ntpath.basename(exe.rstrip("\\/"))
+    if base.lower().endswith(".app"):
+        return base[:-4]
+    return base
+
+
+def running(exe, platform=None, run=subprocess.run, proc="/proc"):
+    """True when the slicer at exe has a process running, False when it has none, None when this
+    computer cannot tell. Windows: tasklist (built into Windows). macOS: ps. Linux: /proc."""
+    if not exe:
+        return None
+    name = _program_name(str(exe))
+    osk = os_key(platform)
+    try:
+        if osk == "win":
+            image = name if name.lower().endswith(".exe") else name + ".exe"
+            r = run(["tasklist", "/FI", f"IMAGENAME eq {image}", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=15,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            # One CSV row per process: "snapmaker-orca.exe","1234",...; none: an INFO line.
+            return any(ln.strip().lower().startswith('"' + image.lower() + '"') for ln in (r.stdout or "").splitlines())
+        if osk == "mac":
+            r = run(["ps", "-axo", "comm="], capture_output=True, text=True, timeout=15)
+            want = name.lower()
+            return any(posixpath.basename(ln.strip()).lower() == want or ("/" + want + ".app/") in ln.lower()
+                       for ln in (r.stdout or "").splitlines())
+        if not os.path.isdir(proc):
+            return None
+        want = name.lower()
+        for pid in os.listdir(proc):
+            if not pid.isdigit():
+                continue
+            try:
+                with open(os.path.join(proc, pid, "cmdline"), "rb") as f:
+                    args = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+            except OSError:
+                continue
+            if args and (posixpath.basename(args[0]).lower() == want or (exe.startswith("flatpak:") and want in (a.lower() for a in args))):
+                return True
+        return False
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+OPEN_WARNING = ("{label} is open. Aviator is about to run {label}'s command line, and once an open {label} window "
+                "closed a few minutes after that (it is not proven the two are linked). Save your work in {label} "
+                "first, or close it.")
