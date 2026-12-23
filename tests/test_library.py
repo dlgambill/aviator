@@ -119,9 +119,29 @@ def test_check_library_dir():
 def test_library_permissions_ask_for_the_folder_only(tmp_path):
     lib = str(tmp_path / "lib")
     p = A.library_permissions(lib)
-    assert p == {"fs_read": [lib + "/*"], "fs_readwrite": [lib + "/*"], "fs_create": [str(tmp_path)]}
+    assert p == {"fs_read": [lib], "fs_readwrite": [lib]}           # exact paths: Orca 2.5 has no wildcards
     os.mkdir(lib)
-    assert A.library_permissions(lib) == {"fs_read": [lib + "/*"], "fs_readwrite": [lib + "/*"]}
+    assert A.library_permissions(lib + os.sep) == p
+
+
+def _orca_254(fs_read=(), fs_readwrite=(), network_http=(), network_socket=(), process=(), threading=False, network=()):
+    """OrcaSlicer 2.5.4's request_permissions: a keyword it does not know is a TypeError."""
+    _orca_254.got = dict(fs_read=list(fs_read), fs_readwrite=list(fs_readwrite), network=list(network))
+
+
+def test_permissions_match_orca_254_signature(tmp_path):
+    kw = dict(network=["https://api.anthropic.com"], **A.library_permissions(str(tmp_path / "lib")))
+    assert A.request_permissions(_orca_254, **kw) == kw
+    assert _orca_254.got["network"] == ["https://api.anthropic.com"]
+
+
+def test_unknown_permission_keyword_never_stops_loading():
+    calls = []
+
+    def strict(network=()):
+        calls.append(list(network))
+    assert A.request_permissions(strict, network=["h"], fs_create=["x"]) == {"network": ["h"]}
+    assert calls == [["h"]]
 
 
 def test_safe_name():
