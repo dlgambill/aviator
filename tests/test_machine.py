@@ -2,7 +2,7 @@
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import ai_settings_advisor as A
+import aviator as A
 from machines import BED_SLINGER, COREXY_ENCLOSED, TOOL_CHANGER, MACHINES
 
 OFF = A.PREFS_OFF

@@ -1,7 +1,7 @@
-"""House rules and preferences ported from U1 Print Hub (modules/tuning.js): one test per rule."""
+"""House rules and preferences: one test per rule."""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import ai_settings_advisor as A
+import aviator as A
 
 PS = {"enable_support": "0", "enable_prime_tower": "1", "layer_height": "0.2", "brim_type": "auto_brim",
       "sparse_infill_density": "15%", "sparse_infill_pattern": "grid", "nozzle_temperature": ["220", "220"],
@@ -50,7 +50,7 @@ def test_existing_03_install_keeps_its_behavior():
     assert rules["primeTower"] is None and rules["idleTemp"] is None and rules["supports"] is None and rules["force"] == {}
 
 
-def test_farm_preset_matches_the_hub_and_fits_together():
+def test_farm_preset_fits_together():
     p = A.PRESETS["farm"]
     rules = A.house_conf(p["house"], OFF)
     assert rules["infill"] == "12%" and rules["primeTower"] == "1" and rules["idleTemp"] == 220 and rules["supports"] == "ai"

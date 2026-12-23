@@ -1,7 +1,7 @@
 """Geometry fingerprint, library records and repeat detection (offline, standard library only)."""
 import io, json, os, random, sys, zipfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import ai_settings_advisor as A
+import aviator as A
 from test_geometry import _object, _sphere, CUBE_V, CUBE_T
 
 
@@ -134,15 +134,15 @@ def test_safe_name():
 
 def test_library_file_for_names_and_reuse(tmp_path):
     lib = str(tmp_path)
-    p = A.library_file_for(lib, "Ball", "Snapmaker U1 (0.4 nozzle)", "fp1", [], [])
-    assert os.path.basename(p) == "Ball - Snapmaker U1 (0.4 nozzle).3mf"
-    taken = ["Ball - Snapmaker U1 (0.4 nozzle).3mf", "Ball - Snapmaker U1 (0.4 nozzle).aviator.json"]
-    recs = [{"file": taken[0], "fingerprint": "fp1", "printer": "Snapmaker U1 (0.4 nozzle)"}]
+    p = A.library_file_for(lib, "Ball", "Generic Tool Changer (0.4 nozzle)", "fp1", [], [])
+    assert os.path.basename(p) == "Ball - Generic Tool Changer (0.4 nozzle).3mf"
+    taken = ["Ball - Generic Tool Changer (0.4 nozzle).3mf", "Ball - Generic Tool Changer (0.4 nozzle).aviator.json"]
+    recs = [{"file": taken[0], "fingerprint": "fp1", "printer": "Generic Tool Changer (0.4 nozzle)"}]
     # same model, same printer: the same copy is refreshed
-    assert A.library_file_for(lib, "Ball renamed", "Snapmaker U1 (0.4 nozzle)", "fp1", recs, taken) == os.path.join(lib, taken[0])
+    assert A.library_file_for(lib, "Ball renamed", "Generic Tool Changer (0.4 nozzle)", "fp1", recs, taken) == os.path.join(lib, taken[0])
     # another model with the same name: a new file, never over someone else's copy
-    q = A.library_file_for(lib, "Ball", "Snapmaker U1 (0.4 nozzle)", "fp2", recs, taken)
-    assert os.path.basename(q) == "Ball - Snapmaker U1 (0.4 nozzle) (2).3mf"
+    q = A.library_file_for(lib, "Ball", "Generic Tool Changer (0.4 nozzle)", "fp2", recs, taken)
+    assert os.path.basename(q) == "Ball - Generic Tool Changer (0.4 nozzle) (2).3mf"
     # a file the user put there by hand is not overwritten either
     r = A.library_file_for(lib, "Cube", "", "fp3", [], ["cube.3mf"])
     assert os.path.basename(r) == "Cube (2).3mf"
@@ -151,7 +151,7 @@ def test_library_file_for_names_and_reuse(tmp_path):
 # ---- records ---------------------------------------------------------------------------
 SUG = {"summary": "Tall part on a small base", "settings": [{"key": "brim_width", "label": "Brim width", "value": "8 mm", "set": "8", "from": "0", "why": "tall"}],
        "structural": {"is": False, "why": None}, "watch": ["watch the tip"], "orientation": None}
-PS = {"printer_settings_id": "Snapmaker U1 (0.4 nozzle)", "print_settings_id": "0.20mm Standard", "filament_settings_id": ["PLA A", "PLA B"],
+PS = {"printer_settings_id": "Generic Tool Changer (0.4 nozzle)", "print_settings_id": "0.20mm Standard", "filament_settings_id": ["PLA A", "PLA B"],
       "brim_width": "0", "filament_type": ["PLA", "PLA"]}
 
 
@@ -162,9 +162,9 @@ def _record(path, fp="abc", when=1766500000, **kw):
 
 
 def test_build_record_says_what_was_decided(tmp_path):
-    r = _record(str(tmp_path / "Ball - U1.3mf"))
-    assert r["file"] == "Ball - U1.3mf" and r["name"] == "Ball"
-    assert r["printer"] == "Snapmaker U1 (0.4 nozzle)" and r["process"] == "0.20mm Standard" and r["filaments"] == ["PLA A", "PLA B"]
+    r = _record(str(tmp_path / "Ball - Y2.3mf"))
+    assert r["file"] == "Ball - Y2.3mf" and r["name"] == "Ball"
+    assert r["printer"] == "Generic Tool Changer (0.4 nozzle)" and r["process"] == "0.20mm Standard" and r["filaments"] == ["PLA A", "PLA B"]
     assert r["fingerprint"] == "abc" and r["saved_at"] == "2025-12-23T14:26:40Z"
     assert r["provider"] == "anthropic" and r["provider_label"] == "Claude (Anthropic)" and r["model"] == "claude-sonnet-5-5"
     assert r["changed"] == [{"key": "brim_width", "label": "Brim width", "from": "0", "to": "8", "why": "tall"}]
@@ -195,16 +195,16 @@ def test_write_and_list_library(tmp_path):
     assert "_dir" not in body and body["fingerprint"] == "b"
     assert A.list_library(str(tmp_path / "missing")) == []
     v = A.record_view(recs[0])
-    assert v == {"file": "Cube.3mf", "name": "Ball", "printer": "Snapmaker U1 (0.4 nozzle)", "saved_at": recs[0]["saved_at"],
+    assert v == {"file": "Cube.3mf", "name": "Ball", "printer": "Generic Tool Changer (0.4 nozzle)", "saved_at": recs[0]["saved_at"],
                  "model": "Claude Sonnet 5.5", "provider": "Claude (Anthropic)", "changed": 1, "summary": SUG["summary"], "reusable": True}
 
 
 def test_find_repeats_prefers_this_printer_then_newest():
     recs = [{"file": "a", "fingerprint": "f", "printer": "X1", "saved_at": "2026-01-03T00:00:00Z"},
-            {"file": "b", "fingerprint": "f", "printer": "U1", "saved_at": "2026-01-01T00:00:00Z"},
-            {"file": "c", "fingerprint": "f", "printer": "U1", "saved_at": "2026-01-02T00:00:00Z"},
-            {"file": "d", "fingerprint": "g", "printer": "U1", "saved_at": "2026-01-04T00:00:00Z"}]
-    assert [r["file"] for r in A.find_repeats(recs, "f", "U1")] == ["c", "b", "a"]
+            {"file": "b", "fingerprint": "f", "printer": "Y2", "saved_at": "2026-01-01T00:00:00Z"},
+            {"file": "c", "fingerprint": "f", "printer": "Y2", "saved_at": "2026-01-02T00:00:00Z"},
+            {"file": "d", "fingerprint": "g", "printer": "Y2", "saved_at": "2026-01-04T00:00:00Z"}]
+    assert [r["file"] for r in A.find_repeats(recs, "f", "Y2")] == ["c", "b", "a"]
     assert [r["file"] for r in A.find_repeats(recs, "f", "P1S")] == ["a", "c", "b"]
     assert A.find_repeats(recs, None) == [] and A.find_repeats(recs, "zzz") == []
 
