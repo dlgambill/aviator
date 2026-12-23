@@ -13,18 +13,26 @@ It's the same idea as U1 Print Hub's "AI suggest" button, moved into the slicer 
 5. You get back a settings sheet with a reason for each change, plus anything to watch for and orientation tips. Speeds are always reviewed against the model and the filament's flow limit.
 6. Tick the rows you want and click **Apply**. They go into your active process and filament presets as normal unsaved edits, so you can see them, revert them, or save the preset.
 
-## House rules
+## Safety rules and house rules
 
-These are enforced in code, not just requested in the prompt. Change them or turn them off in Settings:
+**Safety rules** always apply, for everyone:
 
-- Infill is 12% gyroid unless the AI says the part is structural (it holds a load, takes a screw, or clips onto something).
-- Layer height never goes below 0.16 mm.
-- Flexi and articulated models keep the designer's support settings. A model with Flexi or Articulated in its name counts, and so does any designer on your flexi list.
+- Only a whitelist of settings can be applied, and every value has to pass a type and range check. One value per setting; a setting suggested twice is refused. Anything else the AI suggests is shown as advice for you to set by hand.
+- A per-filament value (temperatures, fans) is only applied when every slot holds the same material.
 - Supports the designer painted stay on.
-- A brim, when a part gets one, is outer only with a 0.2 mm gap from the part. The AI still decides whether a part needs a brim and how wide.
-- Prime tower size (optional): set your own prime volume, rib length and tower brim.
+- Flexi and articulated models keep the designer's support settings. A model with Flexi or Articulated in its name counts, and so does any designer on your flexi list.
 
-Only a whitelist of settings can be applied, and every value has to pass a range check. Anything else the AI suggests is shown as advice for you to set by hand.
+**House rules** are your own preferences, set in Settings. Each one is off when blank, and all of them are enforced in code after the AI answers, not just requested in the prompt. A new install starts with none; **Fill in** loads a preset (for example the print farm rules from U1 Print Hub), and nothing changes until you press Save.
+
+- Infill % (unless the AI says the part is structural) and infill pattern.
+- Minimum layer height.
+- Prime tower always on or always off, and its prime volume, rib length and brim.
+- Part brim gap: when a part gets a brim, it is outer only with this gap. The AI still decides whether a part needs a brim and how wide.
+- Idle temperature a parked tool head holds, for every filament.
+- Supports: "Follow the AI" lets the AI turn supports on or off (flexi models get none, painted supports stay on).
+- Settings fixed for every file, such as seam position, support type or support top gap.
+
+Settings refuses house rules that cannot work together, such as a fixed layer height under the minimum.
 
 ## Install
 
