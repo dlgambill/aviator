@@ -4,16 +4,16 @@
 #
 # [tool.orcaslicer.plugin]
 # name = "AI Settings Advisor"
-# description = "Measures the plate you are about to slice, asks Claude, Gemini or OpenAI which settings it needs, and applies the ones you tick to your presets."
+# description = "Aviator: press Flight to measure the plate, ask Claude, Gemini or OpenAI which settings it needs, apply the ones you tick, and keep an optimized copy in your library."
 # author = "Conduit Lab"
-# version = "0.3.1"
+# version = "0.4.0"
 # ///
 """AI Settings Advisor - an OrcaSlicer 2.5 plugin.
 
 A port of U1 Print Hub's 3MF settings suggester (modules/advisor.js, mesh3mf.js
 and the house rules in tuning.js) that runs inside the slicer instead of the Hub:
 
-  1. "Analyze plate" writes a copy of the open project (unsaved edits included)
+  1. "Flight" writes a copy of the open project (unsaved edits included)
      to this plugin's own folder. The original project is never touched.
   2. The copy is measured: plate size, tallest part against its base, how much
      surface overhangs, floating undersides, bed contact, painted colors,
@@ -34,6 +34,16 @@ and the house rules in tuning.js) that runs inside the slicer instead of the Hub
   5. "Apply" writes the ticked rows into the active process / filament presets
      through Orca's normal setting-change path. They stay unsaved edits until
      you save the preset, so every change is visible and revertible in Orca.
+  6. After Apply, a 3MF copy of the project with those settings embedded goes
+     into the optimized library folder (Settings), beside a JSON record of what
+     changed, why, which AI decided it, when, and the model's geometry
+     fingerprint. The user's own file is never written.
+  7. The fingerprint (vertex sets, order and placement independent) spots a
+     model that is already in the library: the panel offers the saved copy or
+     its settings, and Flight reuses them without a new AI call.
+
+"Flight" in the panel runs steps 1 to 4; the "Flight" script action does the
+same from the Plugins dialog or the Speed Dial.
 
 Threading: the Script worker (execute) owns the panel, the HTTP call and the
 preset edits. on_message runs on the UI thread and only does what must happen
@@ -62,7 +72,7 @@ try:
 except ImportError:  # imported by the offline tests
     orca = None
 
-PLUGIN_VERSION = "0.3.1"
+PLUGIN_VERSION = "0.4.0"
 PROMPT_VERSION = "advisor-plugin 0.3"  # 0.3: printer and filament context from the active presets
 
 API_DEFAULT = "https://api.anthropic.com"
@@ -1867,10 +1877,10 @@ def _ask_anthropic(key, model, system, text, image, schema, max_tokens, base):
     if stop == "refusal":
         raise AIError("refused", "Claude declined to answer this one. Try again, or try another model.")
     if stop == "schema_enforcement_failed":
-        raise AIError("malformed", "Claude's answer did not fit the settings sheet. Press Ask again.")
+        raise AIError("malformed", "Claude's answer did not fit the settings sheet. Press Fly again.")
     out = "\n".join(c.get("text", "") for c in j.get("content", []) or [] if isinstance(c, dict) and c.get("type") == "text").strip()
     if not out:
-        raise AIError("malformed", f"Claude answered with no text (stop_reason {stop}). Press Ask again.")
+        raise AIError("malformed", f"Claude answered with no text (stop_reason {stop}). Press Fly again.")
     u = j.get("usage") or {}
     return {"text": out, "usage": {"input_tokens": u.get("input_tokens") or 0, "output_tokens": u.get("output_tokens") or 0},
             "model": j.get("model") or model}
@@ -1902,7 +1912,7 @@ def _ask_gemini(key, model, system, text, image, schema, max_tokens, base):
     ps = ((c0.get("content") or {}).get("parts")) or []
     out = "".join(p.get("text", "") for p in ps if isinstance(p, dict) and not p.get("thought")).strip()
     if not out:
-        raise AIError("malformed", f"Gemini answered with no text (finishReason {finish}). Press Ask again.")
+        raise AIError("malformed", f"Gemini answered with no text (finishReason {finish}). Press Fly again.")
     u = j.get("usageMetadata") or {}
     return {"text": out, "usage": {"input_tokens": u.get("promptTokenCount") or 0,
                                    "output_tokens": (u.get("candidatesTokenCount") or 0) + (u.get("thoughtsTokenCount") or 0)},
@@ -1935,7 +1945,7 @@ def _ask_openai(key, model, system, text, image, schema, max_tokens, base):
         raise AIError("refused", f"OpenAI declined to answer this one ({refusal}). Try again, or try another model.")
     if not out:
         why = (j.get("incomplete_details") or {}).get("reason") or j.get("status")
-        raise AIError("malformed", f"OpenAI answered with no text ({why}). Press Ask again.")
+        raise AIError("malformed", f"OpenAI answered with no text ({why}). Press Fly again.")
     u = j.get("usage") or {}
     return {"text": out, "usage": {"input_tokens": u.get("input_tokens") or 0, "output_tokens": u.get("output_tokens") or 0},
             "model": j.get("model") or model}
@@ -1969,7 +1979,7 @@ def ask_for_suggestion(provider, key, model, req, base=None):
     sug = parse_suggestion(r["text"])
     if not sug:
         who = PROVIDERS[provider_of(provider)]["short"]
-        raise AIError("malformed", f"{who} did not answer with a settings sheet. Press Ask again.")
+        raise AIError("malformed", f"{who} did not answer with a settings sheet. Press Fly again.")
     return {"suggestion": sug, "model": r["model"], "usage": r["usage"], "provider": r["provider"],
             "cost": estimate_cost(model, r["usage"], provider)}
 
@@ -2095,6 +2105,41 @@ def saved_provider(plugin_file):
             return _find_provider(json.load(f)) or PROVIDER_DEFAULT
     except Exception:
         return PROVIDER_DEFAULT
+
+
+def _find_settings(node, depth=0):
+    """The capability's saved settings inside Orca's plugin config.json, wherever they sit."""
+    if depth > 6:
+        return None
+    if isinstance(node, str) and node[:1] == "{":
+        try:
+            node = json.loads(node)
+        except ValueError:
+            return None
+    if isinstance(node, dict):
+        if node.get("provider") in PROVIDERS and ("house" in node or "keys" in node):
+            return node
+        kids = node.values()
+    elif isinstance(node, list):
+        kids = node
+    else:
+        return None
+    for v in kids:
+        hit = _find_settings(v, depth + 1)
+        if hit is not None:
+            return hit
+    return None
+
+
+def saved_library_dir(plugin_file):
+    """The library folder saved in Settings, read at load time (like saved_provider) so Orca asks
+    for that folder only."""
+    try:
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(plugin_file))), "config.json")
+        with open(path, "r", encoding="utf-8") as f:
+            return library_dir(_find_settings(json.load(f)) or {})
+    except Exception:
+        return library_dir({})
 
 
 # =============================================================================
@@ -2446,6 +2491,312 @@ def build_request(g, rules, flexi, model, provider="anthropic"):
 
 
 # =============================================================================
+# Geometry fingerprint (port of the idea in 3mf-explorer's lib/mesh.mjs)
+# =============================================================================
+# Re-saving a model rewrites its metadata, settings and often the order of its
+# vertices, so a byte hash of the file misses copies that are geometrically the
+# same. The fingerprint depends only on the SET of each mesh's vertices, taken
+# relative to the mesh's own corner (so moving it on the bed changes nothing),
+# and on the set of distinct meshes on the plate (so object order and the number
+# of copies change nothing either).
+FP_SCALE = 1000  # 3 decimals ~= 1 micron, stable across slicer round trips
+
+
+def mesh_signature(verts, ntris=0):
+    """One mesh -> 'vcount-tcount-hash-WxDxH'. Order of vertices and placement do not matter."""
+    if not verts:
+        return None
+    mnx = min(v[0] for v in verts)
+    mny = min(v[1] for v in verts)
+    mnz = min(v[2] for v in verts)
+    s = FP_SCALE
+    q = sorted((round((x - mnx) * s), round((y - mny) * s), round((z - mnz) * s)) for x, y, z in verts)
+    h = hashlib.sha1(b";".join(b"%d,%d,%d" % t for t in q)).hexdigest()[:16]
+    dx = q[-1][0] / s  # sorted by x, and every coordinate starts at 0
+    dy = max(t[1] for t in q) / s
+    dz = max(t[2] for t in q) / s
+    return f"{len(verts):x}-{int(ntris):x}-{h}-{dx:.2f}x{dy:.2f}x{dz:.2f}"
+
+
+def _plate_mesh_leaves(zf, only=None, max_bytes=MAX_BYTES):
+    """Every distinct mesh the plate's printable build items reach (components followed)."""
+    infos = {i.filename.lstrip("/"): i for i in zf.infolist()}
+    lower = {k.lower(): k for k in infos}
+    budget = {"bytes": 0}
+    docs = {}
+
+    def load(path_key):
+        key = str(path_key or "3D/3dmodel.model").lstrip("/")
+        if key not in docs:
+            real = infos.get(key) or infos.get(lower.get(key.lower(), ""))
+            if real is None or budget["bytes"] + real.file_size > max_bytes:
+                docs[key] = None
+            else:
+                budget["bytes"] += real.file_size
+                docs[key] = parse_model(zf.read(real))
+        return docs[key]
+
+    root = load("3D/3dmodel.model")
+    if not root:
+        return {}
+    leaves = {}
+
+    def walk(path_key, objectid, depth):
+        if depth > 8:
+            return
+        doc = load(path_key)
+        obj = doc and doc["objects"].get(str(objectid))
+        if not obj:
+            return
+        if obj["mesh"]:
+            leaves.setdefault(f"{path_key or 'root'}#{objectid}", obj["mesh"])
+            return
+        for c in obj["components"]:
+            walk(c["path"] or path_key, c["objectid"], depth + 1)
+
+    for it in root["build"]:
+        if it["printable"] == "0" or (only and str(it["objectid"]) not in only):
+            continue
+        walk(it["path"], it["objectid"], 0)
+    return leaves
+
+
+def fingerprint_3mf(zf, only=None, max_bytes=MAX_BYTES):
+    """The plate's geometry fingerprint, or None when it has no readable mesh."""
+    leaves = _plate_mesh_leaves(zf, only, max_bytes)
+    sigs = sorted({s for s in (mesh_signature(m["verts"], len(m["tris"])) for m in leaves.values()) if s})
+    if not sigs:
+        return None
+    return {"fp": hashlib.sha1("\n".join(sigs).encode("ascii")).hexdigest()[:20], "meshes": len(sigs),
+            "triangles": sum(len(m["tris"]) for m in leaves.values())}
+
+
+def plate_objects(zf, plate_index=0):
+    """The root object ids on one plate, or None for 'every object' (one plate, or no plate list)."""
+    names = {i.filename.lstrip("/") for i in zf.infolist()}
+    ms = zf.read("Metadata/model_settings.config").decode("utf-8", "replace") if "Metadata/model_settings.config" in names else ""
+    plates = plates_from_model_settings(ms)["plates"]
+    idx = plate_index if 0 <= plate_index < len(plates) else 0
+    plate = plates[idx] if plates else None
+    return set(plate["objects"]) if plate and len(plates) > 1 and plate["objects"] else None
+
+
+def fingerprint_file(path, plate_index=0):
+    with zipfile.ZipFile(path) as zf:
+        return fingerprint_3mf(zf, only=plate_objects(zf, plate_index))
+
+
+# =============================================================================
+# The optimized library: a folder of 3MF copies with the settings embedded,
+# each with a small JSON record of what was decided (no orca calls: testable)
+# =============================================================================
+LIBRARY_VERSION = 1
+LIBRARY_DIRNAME = "Aviator Library"
+RECORD_EXT = ".aviator.json"
+_BAD_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_RESERVED = re.compile(r"^(con|prn|aux|nul|com[0-9]|lpt[0-9])$", re.I)
+# Path components Orca's plugin audit refuses whatever the user grants (plugin-permissions.md).
+_DENIED_PARTS = {"secret", "secrets", "cert", "certs", "certificate", "certificates", "conf", "config"}
+
+
+def default_library_dir(home=None, isdir=os.path.isdir):
+    """~/Documents/Aviator Library, or ~/Aviator Library where there is no Documents folder."""
+    home = home or os.path.expanduser("~")
+    docs = os.path.join(home, "Documents")
+    return os.path.join(docs if isdir(docs) else home, LIBRARY_DIRNAME)
+
+
+def library_dir(c, home=None, isdir=os.path.isdir):
+    v = str((c or {}).get("libraryDir") or "").strip()
+    return os.path.abspath(os.path.expanduser(v)) if v else default_library_dir(home, isdir)
+
+
+def check_library_dir(path):
+    """An error message for a folder the library cannot use, else None."""
+    p = str(path or "").strip()
+    if not p:
+        return None  # blank = the default
+    p = os.path.expanduser(p)
+    if not os.path.isabs(p):
+        return "Give the library folder as a full path, for example C:\\Users\\you\\Documents\\Aviator Library."
+    parts = [x.lower() for x in re.split(r"[\\/]+", p) if x]
+    bad = next((x for x in parts if x in _DENIED_PARTS), None)
+    if bad:
+        return f"Orca never lets a plugin write to a folder named \"{bad}\". Pick another folder."
+    if os.path.splitext(p)[1].lower() == ".3mf":
+        return "That is a file name. Give the folder to keep the optimized copies in."
+    return None
+
+
+def library_permissions(lib, isdir=os.path.isdir):
+    """The file permissions the library needs, and nothing more: read and write inside the folder,
+    and create rights in its parent only while the folder does not exist yet."""
+    lib = os.path.abspath(lib)
+    tree = lib.rstrip("\\/") + "/*"
+    out = {"fs_read": [tree], "fs_readwrite": [tree]}
+    if not isdir(lib):
+        out["fs_create"] = [os.path.dirname(lib.rstrip("\\/"))]
+    return out
+
+
+def safe_name(s, maxlen=80):
+    t = _BAD_NAME.sub(" ", str(s or ""))
+    t = re.sub(r"\s+", " ", t).strip(" .")
+    if not t or _RESERVED.match(t):
+        t = (t + " model").strip() if t else "Untitled"
+    return t[:maxlen].rstrip(" .") or "Untitled"
+
+
+def library_file_for(lib, project_name, printer, fp, records, taken=()):
+    """Where the optimized copy goes. One copy per model and printer: saving the same model for the
+    same printer again replaces that copy; anything else gets a name not yet used in the folder."""
+    for r in records or []:
+        if r.get("fingerprint") == fp and (r.get("printer") or "") == (printer or "") and r.get("file"):
+            return os.path.join(lib, r["file"])
+    base = safe_name(project_name)
+    if printer:
+        base = safe_name(f"{base} - {printer}", 120)
+    used = {str(x).lower() for x in taken} | {str(r.get("file") or "").lower() for r in records or []}
+    name, n = base + ".3mf", 2
+    while name.lower() in used or (name[:-4] + RECORD_EXT).lower() in used:
+        name = f"{base} ({n}).3mf"
+        n += 1
+    return os.path.join(lib, name)
+
+
+def record_path(file_3mf):
+    return os.path.splitext(file_3mf)[0] + RECORD_EXT
+
+
+def utc_now_iso(now=None):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now if now is not None else time.time()))
+
+
+def build_record(file_3mf, project_name, ps, fp, suggestion, applied_rows, provider, model, source,
+                 original=None, now=None):
+    """What was decided for this model, kept beside its optimized copy."""
+    ps = ps or {}
+    sug = suggestion or {}
+    return {
+        "aviator": LIBRARY_VERSION,
+        "plugin_version": PLUGIN_VERSION,
+        "file": os.path.basename(file_3mf),
+        "name": str(project_name or "Untitled"),
+        "printer": str(as_list(ps.get("printer_settings_id"))[0] if as_list(ps.get("printer_settings_id")) else ""),
+        "process": str(as_list(ps.get("print_settings_id"))[0] if as_list(ps.get("print_settings_id")) else ""),
+        "filaments": [str(x) for x in as_list(ps.get("filament_settings_id"))],
+        "fingerprint": (fp or {}).get("fp"),
+        "meshes": (fp or {}).get("meshes"),
+        "saved_at": utc_now_iso(now),
+        "provider": provider_of(provider),
+        "provider_label": PROVIDERS[provider_of(provider)]["label"],
+        "model": model,
+        "source": source,   # "ai", "cache" (same answer as before) or "library" (reused)
+        "original": original or None,
+        "summary": sug.get("summary") or "",
+        "structural": sug.get("structural"),
+        "watch": list(sug.get("watch") or []),
+        "orientation": sug.get("orientation"),
+        "changed": [{"key": r["key"], "label": r.get("label") or r["key"], "from": r.get("current"),
+                     "to": r.get("set"), "why": r.get("why") or ""} for r in applied_rows or []],
+        "suggestion": {k: sug.get(k) for k in ("summary", "settings", "structural", "watch", "orientation")},
+    }
+
+
+def parse_record(text, path=None):
+    """A record read back from disk, or None when it is not one of ours."""
+    try:
+        j = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(j, dict) or not isinstance(j.get("aviator"), int) or not j.get("fingerprint") or not j.get("file"):
+        return None
+    if os.path.basename(str(j["file"])) != j["file"]:
+        return None  # a record only ever names a file beside it
+    sug = j.get("suggestion")
+    if not isinstance(sug, dict) or not isinstance(sug.get("settings"), list):
+        j["suggestion"] = None
+    if path:
+        j["_dir"] = os.path.dirname(path)
+    return j
+
+
+def list_library(lib):
+    """Every record in the folder whose 3MF is still there, newest first. A missing folder is empty."""
+    try:
+        names = os.listdir(lib)
+    except FileNotFoundError:
+        return []
+    have = {n.lower() for n in names}
+    out = []
+    for n in names:
+        if not n.lower().endswith(RECORD_EXT):
+            continue
+        p = os.path.join(lib, n)
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                r = parse_record(f.read(), p)
+        except (OSError, UnicodeDecodeError):
+            continue
+        if r and r["file"].lower() in have:
+            out.append(r)
+    out.sort(key=lambda r: str(r.get("saved_at") or ""), reverse=True)
+    return out
+
+
+def write_record(file_3mf, rec):
+    """Write the record beside its copy (temp file, then rename, so a reader never sees half)."""
+    final = record_path(file_3mf)
+    tmp = final + ".tmp"
+    body = {k: v for k, v in rec.items() if not k.startswith("_")}
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(body, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, final)
+    return final
+
+
+def find_repeats(records, fp, printer=None):
+    """Saved copies of this same geometry: the active printer's first, then newest first."""
+    if not fp:
+        return []
+    hits = sorted((r for r in records or [] if r.get("fingerprint") == fp),
+                  key=lambda r: str(r.get("saved_at") or ""), reverse=True)
+    return sorted(hits, key=lambda r: (r.get("printer") or "") != (printer or ""))  # stable: newest stays first
+
+
+def in_library(path, lib):
+    """True when path is a file inside the library folder."""
+    if not path or not lib:
+        return False
+    try:
+        a = os.path.normcase(os.path.abspath(path))
+        b = os.path.normcase(os.path.abspath(lib)).rstrip("\\/")
+        return os.path.dirname(a) == b
+    except (TypeError, ValueError):
+        return False
+
+
+def record_view(r):
+    """What the panel shows for one saved copy."""
+    return {"file": r.get("file"), "name": r.get("name"), "printer": r.get("printer") or "", "saved_at": r.get("saved_at"),
+            "model": model_label(r.get("provider"), r.get("model")) if r.get("model") else None,
+            "provider": r.get("provider_label") or r.get("provider"),
+            "changed": len(r.get("changed") or []), "summary": r.get("summary") or "",
+            "reusable": bool(r.get("suggestion"))}
+
+
+def reuse_suggestion(rec):
+    """The saved answer, in the shape plan_rows and the panel expect, or None."""
+    s = (rec or {}).get("suggestion")
+    if not isinstance(s, dict) or not isinstance(s.get("settings"), list):
+        return None
+    st = s.get("structural") if isinstance(s.get("structural"), dict) else {"is": False, "why": None}
+    return {"summary": str(s.get("summary") or ""), "settings": [x for x in s["settings"] if isinstance(x, dict)],
+            "structural": {"is": bool(st.get("is")), "why": st.get("why")},
+            "watch": [str(w) for w in (s.get("watch") or [])][:5], "orientation": s.get("orientation")}
+
+
+# =============================================================================
 # The panel
 # =============================================================================
 PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><style>
@@ -2493,14 +2844,32 @@ input,select,textarea{font:inherit;color:var(--fg);background:var(--bg);border:1
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:0 var(--s2)}
 .hint{font-size:11px;color:var(--muted);margin-top:var(--s1)}
 [hidden]{display:none!important}
+button.flight{display:flex;align-items:center;justify-content:center;gap:10px;width:100%;padding:12px 16px;font-size:16px;font-weight:700;letter-spacing:.02em;border-radius:8px}
+button.flight svg{width:20px;height:20px;fill:currentColor}
+.bar{height:3px;border-radius:2px;background:var(--soft);overflow:hidden;margin-top:var(--s2)}
+.bar i{display:block;height:100%;width:35%;background:var(--accent);border-radius:2px;animation:slide 1.2s ease-in-out infinite}
+@keyframes slide{0%{margin-left:-35%}100%{margin-left:100%}}
+.steps{list-style:none;padding:0;margin:var(--s2) 0 0;font-size:12px;color:var(--muted)}
+.steps li{margin:2px 0}.steps li.now{color:var(--fg);font-weight:600}.steps li.done:before{content:"\2713  "}.steps li.now:before{content:"\203A  "}.steps li.todo:before{content:"\00B7  "}
+.repeat{border:1px solid var(--accent);border-radius:var(--r);padding:var(--s3);margin-top:var(--s3);background:var(--soft)}
+.lib{margin-top:var(--s3)}
+.lib summary{cursor:pointer;font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+.libitem{display:flex;gap:var(--s2);align-items:flex-start;padding:6px 0;border-top:1px solid var(--line)}
+.libitem .sp{flex:1;min-width:0}
+.libitem .nm{font-weight:600;overflow-wrap:anywhere}
+.libitem .meta{font-size:11px;color:var(--muted);overflow-wrap:anywhere}
 </style></head><body>
-<div class="top"><h1>AI Settings Advisor</h1><span class="sp"></span><button class="link" id="gear" title="Settings">Settings</button></div>
-<div class="proj" id="proj">Open a project, then analyze the plate.</div>
+<div class="top"><h1>Aviator</h1><span class="sp"></span><button class="link" id="gear" title="Settings">Settings</button></div>
+<div class="proj" id="proj">Open a project, then press Flight.</div>
 
 <section id="main">
-  <div class="row"><button class="primary" id="go">Analyze plate</button><button id="again" hidden>Ask again</button></div>
+  <button class="primary flight" id="go" title="Measure the plate, ask the AI, check the answer against your rules, then show the changes"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 16v-2l-8-5V3.5a1.5 1.5 0 0 0-3 0V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5z"/></svg>Flight</button>
+  <div class="row" style="margin-top:6px"><button id="again" hidden title="Ignore saved answers and ask the AI again (costs a call)">Fly again with a fresh answer</button></div>
   <div class="status" id="status"></div>
+  <div id="progress" hidden><div class="bar"><i></i></div><ul class="steps" id="steps"></ul></div>
+  <div id="repeat"></div>
   <div id="result"></div>
+  <details class="lib" id="libbox"><summary id="libsum">Library</summary><div id="lib"></div></details>
 </section>
 
 <section id="cfg" hidden>
@@ -2515,6 +2884,12 @@ input,select,textarea{font:inherit;color:var(--fg);background:var(--bg);border:1
   <label class="f" for="target">Target printer</label><select id="target"></select>
   <div class="hint">A project set up for another printer is converted to this one first (a copy, keeping its colors), so the answer is for the machine you print on.</div>
   <div class="row" style="margin-top:6px"><button id="reftpl">Refresh printer template</button></div>
+  <h2>Optimized library</h2>
+  <label class="f" for="libdir">Library folder</label>
+  <input id="libdir" autocomplete="off" spellcheck="false">
+  <div class="hint" id="libhint">After you apply settings, a copy of the project with them embedded is saved here, with a note of what changed and why. Your own file is never changed. Leave blank for the default.</div>
+  <label class="f" for="autosave">Save to the library after Apply</label>
+  <select id="autosave"><option value="1">Yes</option><option value="0">No</option></select>
   <h2>House rules</h2>
   <div class="hint">Your own preferences, enforced in code after the answer. Leave a field blank to turn it off. Safety checks (allowed settings, ranges, painted and flexi supports) always apply.</div>
   <div class="row" style="margin-top:6px"><select id="preset"></select><button id="usepreset">Fill in</button></div>
@@ -2572,18 +2947,53 @@ function renderResult(){
   }
   h+='</table>';
   const n=applyRows.filter(x=>ticked[x.key]).length;
-  if(applyRows.length) h+='<div class="row" style="margin-top:10px"><button class="primary" id="apply"'+(n&&!S.busy?'':' disabled')+'>Apply '+n+' to presets</button></div>';
+  h+='<div class="row" style="margin-top:10px">'+(applyRows.length?'<button class="primary" id="apply"'+(n&&!S.busy?'':' disabled')+'>Apply '+n+' to presets</button>':'')+'<button id="dismiss"'+(S.busy?' disabled':'')+'>'+(S.applied?'Close':'Cancel')+'</button></div>';
+  if(!S.applied&&applyRows.length) h+='<div class="hint">Apply makes unsaved edits to your active presets. Nothing is saved until you save the preset in Orca, and you can discard them there.</div>';
   if(S.applied){
     const a=S.applied;
     h+='<div class="note'+(a.failed.length?' err':'')+'">'+(a.applied.length?'Applied '+a.applied.length+': '+a.applied.map(x=>esc(x.key)+' = '+esc(x.to)).join(', ')+'. They are unsaved preset edits - save the preset in Orca to keep them.':'')+
        (a.failed.length?'<br>Not applied: '+a.failed.map(x=>esc(x.key)+' ('+esc(x.reason)+')').join('; '):'')+'</div>';
   }
+  if(S.saved) h+='<div class="note'+(S.saved.error?' err':'')+'">'+(S.saved.error?esc(S.saved.error):'Saved to your library as '+esc(S.saved.file)+', with these settings in it and a note of what changed. Your own file was not changed.')+'</div>';
   if(r.watch&&r.watch.length) h+='<h2>Watch</h2><ul>'+r.watch.map(w=>'<li>'+esc(w)+'</li>').join('')+'</ul>';
   if(r.orientation) h+='<h2>Orientation</h2><div>'+esc(r.orientation)+'</div>';
-  h+='<div class="foot">'+esc(r.model||'')+(r.cost!=null?' · about $'+Number(r.cost).toFixed(4):'')+(r.cached?' · from cache, free':'')+'</div></div>';
+  h+='<div class="foot">'+esc(r.model||'')+(r.library?' · reused from your library ('+esc(when(r.library.saved_at))+'), free':(r.cost!=null?' · about $'+Number(r.cost).toFixed(4):'')+(r.cached?' · from cache, free':''))+'</div></div>';
   box.innerHTML=h;
   box.querySelectorAll('input[type=checkbox]').forEach(c=>c.onchange=()=>{ticked[c.dataset.k]=c.checked;renderResult();});
   const ap=$('apply'); if(ap) ap.onclick=()=>send('apply',{keys:applyRows.filter(x=>ticked[x.key]).map(x=>x.key)});
+  const dm=$('dismiss'); if(dm) dm.onclick=()=>send('dismiss');
+}
+function when(iso){ if(!iso) return ''; const d=new Date(iso); return isNaN(d)?String(iso):d.toLocaleDateString(undefined,{year:'numeric',month:'short',day:'numeric'})+' '+d.toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'}); }
+const STAGES=[['read','Read the plate'],['measure','Measure the model'],['library','Check your library'],['ask','Ask the AI'],['rules','Check the answer against your rules']];
+function renderProgress(){
+  const on=S.busy&&STAGES.some(x=>x[0]===S.stage); $('progress').hidden=!S.busy;
+  if(!on){ $('steps').innerHTML=''; return; }
+  const i=STAGES.findIndex(x=>x[0]===S.stage);
+  $('steps').innerHTML=STAGES.map((x,k)=>'<li class="'+(k<i?'done':k===i?'now':'todo')+'">'+esc(x[1])+'</li>').join('');
+}
+function renderRepeat(){
+  const r=S.repeat, box=$('repeat');
+  if(!r||S.busy||S.result){ box.innerHTML=''; return; }
+  let h='<div class="repeat">';
+  if(r.is_copy) h+='<div class="lab">This is an optimized copy from your library.</div><div class="why">Saved '+esc(when(r.saved_at))+(r.printer?' for '+esc(r.printer):'')+'. Its settings are already in it'+(r.changed?' ('+r.changed+' changed)':'')+'.</div>';
+  else h+='<div class="lab">Already optimized</div><div class="why">You flew this model on '+esc(when(r.saved_at))+(r.printer?' for '+esc(r.printer):'')+' with '+esc(r.model||'the AI')+(r.changed?', '+r.changed+' settings changed':'')+'.'+(r.same_printer?'':' That was for another printer than the one selected now.')+'</div>';
+  h+='<div class="row" style="margin-top:8px">'+(r.reusable?'<button class="primary" id="reuse">Reuse its settings</button>':'')+(r.is_copy?'':'<button id="openrep">Open saved copy</button>')+'</div>';
+  if(r.reusable) h+='<div class="hint">Reuse shows the saved settings checked against your rules today, with no new AI call. Flight does the same; Fly again asks the AI afresh.</div>';
+  box.innerHTML=h+'</div>';
+  const ru=$('reuse'); if(ru) ru.onclick=()=>send('analyze',{reuse:r.file});
+  const op=$('openrep'); if(op) op.onclick=()=>send('open_lib',{file:r.file});
+}
+function renderLib(){
+  const L=S.library||{items:[]}, items=L.items||[];
+  $('libsum').textContent='Library ('+items.length+')';
+  let h='<div class="hint">'+esc(L.dir||'')+'</div>';
+  if(L.error) h+='<div class="note err">'+esc(L.error)+'</div>';
+  if(!items.length&&!L.error) h+='<div class="hint">Nothing saved yet. Optimized copies appear here after you apply settings.</div>';
+  for(const it of items){
+    h+='<div class="libitem"><div class="sp"><div class="nm">'+esc(it.name)+'</div><div class="meta">'+esc(when(it.saved_at))+(it.printer?' · '+esc(it.printer):'')+(it.changed?' · '+it.changed+' changed':'')+'</div><div class="meta">'+esc(it.file)+'</div></div><button data-open="'+esc(it.file)+'"'+(S.busy?' disabled':'')+'>Open</button></div>';
+  }
+  $('lib').innerHTML=h;
+  $('lib').querySelectorAll('button[data-open]').forEach(b=>b.onclick=()=>send('open_lib',{file:b.dataset.open}));
 }
 function convNote(){
   const c=S&&S.convert; if(!c||c.already) return '';
@@ -2595,13 +3005,13 @@ function convNote(){
 function tick(){ if(S&&S.busy){ $('status').textContent=(S.status||'Working')+' '+Math.round((Date.now()-t0)/1000)+' s'; } }
 function render(){
   const p=S.project;
-  $('proj').textContent=p&&p.name?(p.name+(p.of>1?' · plate '+p.plate+' of '+p.of:'')):'Open a project, then analyze the plate.';
+  $('proj').textContent=p&&p.name?(p.name+(p.of>1?' · plate '+p.plate+' of '+p.of:'')):'Open a project, then press Flight.';
   $('go').disabled=S.busy; $('again').hidden=!S.result; $('again').disabled=S.busy;
   const st=$('status'); st.className='status'+(S.error?' err':'');
   if(S.busy){ if(!timer){t0=Date.now();timer=setInterval(tick,500);} tick(); }
   else { if(timer){clearInterval(timer);timer=null;} st.textContent=S.error||S.status||''; }
   if(!S.settings.key_set && !S.result && !S.busy && !S.error) st.textContent='Add your '+provLabel(S.settings.provider)+' API key in Settings to start.';
-  renderResult(); fillCfg();
+  renderProgress(); renderRepeat(); renderResult(); renderLib(); fillCfg();
 }
 let cfgFilled=false, prov=null;
 const OTHER='__other__';
@@ -2633,6 +3043,7 @@ function fillCfg(){
   $('force').innerHTML=forceHtml(c.forceMeta);
   fillHouse(c.house, c.flexi);
   $('target').innerHTML='<option value="">Keep the project\'s printer</option>'+c.printers.map(n=>'<option value="'+esc(n)+'">'+esc(n)+'</option>').join(''); $('target').value=c.target||'';
+  $('libdir').value=c.libraryDir||''; $('libdir').placeholder=c.libraryDefault||''; $('autosave').value=c.autoSave===false?'0':'1';
 }
 const HK=['infill','pattern','minLayer','primeVolume','ribLength','towerBrim','brimGap','primeTower','idleTemp','supports'];
 function forceHtml(meta){
@@ -2662,11 +3073,15 @@ function readHouse(){
 }
 $('provider').onchange=()=>{ prov=$('provider').value; $('key').value=''; fillProvider(); fillModels(); $('cfgstatus').textContent=''; };
 $('model').onchange=()=>{ const o=$('model').value===OTHER; $('custom').hidden=!o; if(o) $('custom').focus(); };
+let probeT=null;
 orca.onMessage(m=>{
   if(!m) return;
   if(m.type==='state'){ S=m; if(m.fresh) ticked={}; render(); }
   else if(m.type==='open_copy'){ send('open_copy'); }
   else if(m.type==='reanalyze'){ send('analyze',{force:!!m.force,switched:true,capture:!!m.capture,original:m.original||null,name:m.name||null}); }
+  else if(m.type==='flight'){ if(!S||!S.busy) send('analyze',{force:false}); }
+  else if(m.type==='probe'){ clearTimeout(probeT); probeT=setTimeout(()=>send('probe'),1200); }
+  else if(m.type==='save_library'){ send('save_library'); }
   else if(m.type==='cfg'){ $('cfgstatus').className='status'+(m.error?' err':''); $('cfgstatus').textContent=m.error||m.message||''; if(m.reset) cfgFilled=false; }
 });
 $('go').onclick=()=>send('analyze',{force:false});
@@ -2676,7 +3091,7 @@ $('gear').onclick=()=>showCfg($('cfg').hidden);
 $('back').onclick=()=>showCfg(false);
 $('save').onclick=()=>{
   const house=readHouse();
-  send('save_settings',{provider:prov,key:$('key').value.trim(),model:chosenModel(),target:$('target').value,house:house,flexi:$('flexi').value.split('\n').map(s=>s.trim()).filter(Boolean)});
+  send('save_settings',{provider:prov,key:$('key').value.trim(),model:chosenModel(),target:$('target').value,libraryDir:$('libdir').value.trim(),autoSave:$('autosave').value!=='0',house:house,flexi:$('flexi').value.split('\n').map(s=>s.trim()).filter(Boolean)});
   $('key').value='';
 };
 $('test').onclick=()=>{ send('test',{provider:prov,key:$('key').value.trim(),model:chosenModel()}); $('cfgstatus').className='status'; $('cfgstatus').textContent='Testing...'; };
@@ -2747,15 +3162,30 @@ def apply_to_presets(rows, ps):
 # =============================================================================
 # Orca capability
 # =============================================================================
+PERM_RETRY_S = 2.0     # off the UI thread Orca refuses the first blocked call and asks;
+PERM_RETRY_MAX = 30    # retry this often (about a minute) so the user's Yes takes effect
+
+_ADVISOR = None        # the panel capability, so the Flight script action can reach it
+
 if orca is not None:
 
     class AISettingsAdvisor(orca.script.ScriptPluginCapabilityBase):
         panel = None
         _q = None
         _cancelled = False
+        _auto_fly = False
 
         def get_name(self):
-            return "AI Settings Advisor"
+            return "AI Settings Advisor"   # an identity: renaming it loses the saved settings
+
+        def on_load(self):
+            global _ADVISOR
+            _ADVISOR = self
+
+        def on_unload(self):
+            global _ADVISOR
+            if _ADVISOR is self:
+                _ADVISOR = None
 
         # ---- config -----------------------------------------------------------
         def _cfg(self):
@@ -2787,6 +3217,8 @@ if orca is not None:
                     "target": resolve_target(c.get("targetPrinter"), names, legacy_target(c)), "printers": names,
                     "model": self._model(c, prov),
                     "models": [{"id": i, "label": m["label"]} for i, m in PROVIDERS[prov]["models"].items()],
+                    "libraryDir": str(c.get("libraryDir") or ""), "libraryDefault": library_dir({}),
+                    "autoSave": c.get("autoSave") is not False,
                     **house_view(c)}
 
         # ---- state pushed to the page ------------------------------------------
@@ -2799,26 +3231,34 @@ if orca is not None:
             st = self._state
             self._post(type="state", fresh=fresh, busy=st["busy"], status=st["status"], error=st["error"],
                        project=st["project"], result=st["result"], applied=st["applied"], convert=st.get("convert"),
+                       stage=st.get("stage"), repeat=st.get("repeat"), saved=st.get("saved"), library=st.get("library"),
                        settings=self._settings_view())
 
         # ---- the worker ---------------------------------------------------------
         def execute(self):
+            return self.run_panel(auto_fly=False)
+
+        def fly(self):
+            """The Flight script action: start a flight in the open panel, or open it and fly."""
+            if self.panel is not None and self.panel.is_open():
+                self.panel.show()
+                if self._state.get("busy"):
+                    return orca.ExecutionResult.success("A flight is already under way in the panel.")
+                self._post(type="flight")
+                return orca.ExecutionResult.success("Flight started in the panel.")
+            return self.run_panel(auto_fly=True)
+
+        def run_panel(self, auto_fly=False):
             if self.panel is not None and self.panel.is_open():
                 self.panel.show()
                 return orca.ExecutionResult.success("AI Settings Advisor is already open.")
+            global _ADVISOR
+            _ADVISOR = self
+            self._auto_fly = bool(auto_fly)
             q = queue.Queue()
-            self._q = q
-            self._cancelled = False
-            self._state = {"busy": False, "status": "", "error": None, "project": None, "result": None, "applied": None, "ps": None}
-            self._printer_names, self._active_printer, self._process_names = [], None, []
-            self._pending_open = None
-            self._state["convert"] = None
-            self._storage = orca.host.plugin.storage()
-            self._work = os.path.join(self._storage, "work")
-            os.makedirs(self._work, exist_ok=True)
-            self._cache_file = os.path.join(self._storage, "answers.json")
+            self._setup(q)
             try:
-                self.panel = orca.host.ui.create_dock_panel(html=PAGE, title="AI Settings Advisor", width=380, height=640,
+                self.panel = orca.host.ui.create_dock_panel(html=PAGE, title="Aviator", width=380, height=640,
                                                             on_message=self._on_message, on_close=self._on_close, dock="right")
                 while True:
                     msg = q.get()
@@ -2827,7 +3267,7 @@ if orca is not None:
                     try:
                         self._handle(msg)
                     except Exception as e:  # keep the panel alive whatever one command does
-                        self._state.update(busy=False, error=f"{type(e).__name__}: {e}")
+                        self._state.update(busy=False, stage=None, error=f"{type(e).__name__}: {e}")
                         self._push()
             except Exception as e:
                 return orca.ExecutionResult.failure(orca.PluginResult.RecoverableError, f"AI Settings Advisor failed: {e}")
@@ -2835,6 +3275,22 @@ if orca is not None:
                 if self._q is q:
                     self._q = None
                 self.panel = None
+
+        def _setup(self, q):
+            """Fresh state for one panel session (also used by the offline tests)."""
+            self._q = q
+            self._cancelled = False
+            self._state = {"busy": False, "status": "", "error": None, "project": None, "result": None, "applied": None, "ps": None,
+                           "stage": None, "repeat": None, "saved": None, "library": None, "fp": None, "convert": None}
+            self._records = []
+            self._pending_save = None
+            self._flight = None
+            self._printer_names, self._active_printer, self._process_names = [], None, []
+            self._pending_open = None
+            self._storage = orca.host.plugin.storage()
+            self._work = os.path.join(self._storage, "work")
+            os.makedirs(self._work, exist_ok=True)
+            self._cache_file = os.path.join(self._storage, "answers.json")
 
         def on_cancelled(self):
             self._cancelled = True
@@ -2853,6 +3309,23 @@ if orca is not None:
                 self._read_printers()
             if cmd == "hello":
                 self._push()
+                if self._q is not None:
+                    self._q.put({"cmd": "library"})
+                if self._auto_fly:
+                    self._auto_fly = False
+                    msg = {"cmd": "analyze", "force": False}
+                    cmd = "analyze"
+                else:
+                    self._probe_ui()
+                    return
+            if cmd == "probe":
+                self._probe_ui()
+                return
+            if cmd == "open_lib":
+                self._open_library_file(msg.get("file"))
+                return
+            if cmd == "save_library":
+                self._save_library_ui()
                 return
             if cmd == "open_copy":
                 out = self._pending_open
@@ -2904,7 +3377,7 @@ if orca is not None:
                             # unsaved changes), capture the result as the template, then convert.
                             self._q.put({"cmd": "switch_printer", "target": target, "capture": True, "original": original, "name": name})
                         return
-                    self._state.update(busy=True, error=None, status="Reading the plate", applied=None)
+                    self._state.update(busy=True, error=None, status="Reading the plate", stage="read", applied=None, saved=None)
                     self._push()
                     copy = os.path.join(self._work, "plate-copy.3mf")
                     plater.export_3mf_copy(copy)  # UI thread only; renders the plate thumbnail
@@ -2917,9 +3390,68 @@ if orca is not None:
                     live = live_config(orca.host.preset_bundle())
                 except Exception:
                     live = None  # the copy carries the same full config; machine_context says which was used
-                msg.update(copy=copy, name=name, plate_index=plate_index, live=live)
+                msg.update(copy=copy, name=name, plate_index=plate_index, live=live, path=path)
             if self._q is not None:
                 self._q.put(msg)
+
+        def _probe_ui(self):
+            """UI thread: export a quiet copy so the worker can tell whether this model is already
+            in the library. Skipped while a flight runs (that flight checks the library itself)."""
+            if self._state.get("busy") or self._q is None:
+                return
+            try:
+                model = orca.host.model()
+                if not model.object_count():
+                    self._state["repeat"] = None
+                    self._push()
+                    return
+                plater = orca.host.plater()
+                path = plater.project_path()
+                self._read_printers()
+                probe = os.path.join(self._work, "probe.3mf")
+                plater.export_3mf_copy(probe)
+                self._q.put({"cmd": "probe", "copy": probe, "plate_index": model.current_plate_index(), "path": path})
+            except Exception:
+                pass  # a probe is a courtesy; Flight checks the library anyway
+
+        def _record_by_file(self, file):
+            return next((r for r in self._records if r.get("file") == file), None)
+
+        def _open_library_file(self, file):
+            """UI thread: open a saved copy in this Orca (Orca asks once before it starts itself)."""
+            rec = self._record_by_file(file)
+            if not rec:
+                return
+            path = os.path.join(rec["_dir"], rec["file"])
+            try:
+                import subprocess
+                subprocess.Popen([orca_exe(), "--single-instance", path], close_fds=True)
+                self._state.update(status="Opening " + rec["file"], error=None)
+            except Exception as e:
+                self._state.update(error=f"Could not open it ({e}). Open it with File > Open: {path}")
+            self._push()
+
+        def _save_library_ui(self):
+            """UI thread: write the optimized copy (export_3mf_copy only runs here, and a permission
+            prompt here answers at once), then the record beside it."""
+            job, self._pending_save = self._pending_save, None
+            if not job:
+                return
+            st = self._state
+            try:
+                os.makedirs(os.path.dirname(job["path"]), exist_ok=True)
+                orca.host.plater().export_3mf_copy(job["path"])
+                write_record(job["path"], job["record"])
+                st["saved"] = {"file": os.path.basename(job["path"]), "dir": os.path.dirname(job["path"])}
+            except PermissionError:
+                st["saved"] = {"error": f"Not saved to the library: Orca did not allow writing to {os.path.dirname(job['path'])}. "
+                                        "Allow it in the Plugins dialog's Permissions tab, or pick another folder in Settings."}
+            except Exception as e:
+                st["saved"] = {"error": f"Not saved to the library: {e}"}
+            st.update(busy=False, status="", stage=None)
+            self._push()
+            if self._q is not None and not st["saved"].get("error"):
+                self._q.put({"cmd": "library"})
 
         def _read_printers(self):
             try:
@@ -2992,6 +3524,15 @@ if orca is not None:
                     self._pending_open = None
                     self._state.update(busy=False, status="")
                     self._post(type="reanalyze", force=False)
+                    return
+                if self.panel is None or not getattr(self, "_state", None):
+                    return
+                L = orca.LifecycleEvent
+                if event in (L.ProjectOpened, L.ObjectAdded, L.ObjectChanged, L.PlateSelected):
+                    self._post(type="probe")  # the page waits a moment so a burst of events probes once
+                elif event in (L.NewProject, L.ProjectClosed):
+                    self._state.update(repeat=None, result=None, applied=None, saved=None, project=None)
+                    self._push()
             except Exception:
                 pass
 
@@ -3005,6 +3546,13 @@ if orca is not None:
                 self._analyze(msg)
             elif cmd == "apply":
                 self._apply(msg)
+            elif cmd == "probe":
+                self._probe(msg)
+            elif cmd == "library":
+                self._refresh_library()
+            elif cmd == "dismiss":
+                self._state.update(result=None, applied=None, saved=None, error=None, status="")
+                self._push(fresh=True)
             elif cmd == "save_settings":
                 self._save_settings(msg)
             elif cmd == "clear_key":
@@ -3036,6 +3584,68 @@ if orca is not None:
             except OSError:
                 pass
 
+        # ---- the optimized library (worker side) ------------------------------
+        def _lib(self, c=None):
+            return library_dir(c if c is not None else self._cfg())
+
+        def _fs_retry(self, fn, what):
+            """Run a file operation in the library from this worker. Off the UI thread Orca refuses
+            the first blocked call even when the user then says Yes, so wait and try again."""
+            for i in range(PERM_RETRY_MAX):
+                try:
+                    return fn()
+                except PermissionError:
+                    if i == 0:
+                        self._state["status"] = f"Orca is asking to let this plugin {what}. Answer it to go on"
+                        self._push()
+                    if self._cancelled:
+                        raise
+                    time.sleep(PERM_RETRY_S)
+            return fn()
+
+        def _refresh_library(self, push=True):
+            lib = self._lib()
+            try:
+                self._records = self._fs_retry(lambda: list_library(lib), "read your library folder")
+                err = None
+            except PermissionError:
+                self._records, err = [], f"Orca did not allow reading {lib}. Allow it in the Plugins dialog's Permissions tab, or pick another folder in Settings."
+            except OSError as e:
+                self._records, err = [], f"Could not read the library folder: {e}"
+            self._state["library"] = {"dir": lib, "items": [record_view(r) for r in self._records], "error": err}
+            if push:
+                if not self._state.get("busy") and self._state.get("status", "").startswith("Orca is asking"):
+                    self._state["status"] = ""
+                self._push()
+
+        def _repeat_view(self, fp, printer, path):
+            lib = self._lib()
+            is_copy = in_library(path, lib)
+            hits = find_repeats(self._records, (fp or {}).get("fp"), printer)
+            if is_copy:
+                mine = next((r for r in self._records if os.path.normcase(os.path.join(r["_dir"], r["file"])) == os.path.normcase(os.path.abspath(path))), None)
+                hits = [mine] + [h for h in hits if h is not mine] if mine else hits
+            if not hits:
+                return None
+            r = hits[0]
+            return {**record_view(r), "is_copy": bool(is_copy), "same_printer": (r.get("printer") or "") == (printer or ""), "others": len(hits) - 1}
+
+        def _active_printer_name(self):
+            return self._active_printer or ""
+
+        def _probe(self, msg):
+            if self._state.get("busy"):
+                return
+            try:
+                fp = fingerprint_file(msg["copy"], msg.get("plate_index") or 0)
+            except Exception:
+                return
+            if not self._records:
+                self._refresh_library(push=False)
+            self._state["fp"] = fp
+            self._state["repeat"] = self._repeat_view(fp, self._active_printer_name(), msg.get("path"))
+            self._push()
+
         def _analyze(self, msg):
             st = self._state
             c = self._cfg()
@@ -3043,21 +3653,45 @@ if orca is not None:
             key, _ = self._key(c, prov)
             model = self._model(c, prov)
             rules = rules_for_config(c)
+            st.update(stage="measure", status="Measuring the model")
+            self._push()
             g = gather(msg["copy"], msg.get("plate_index") or 0, msg.get("name"), msg.get("live"))
             st["project"] = {"name": msg.get("name"), "plate": g["plate"]["n"], "of": g["plate"]["of"]}
             st["ps"] = g["ps"]
+            try:
+                fp = fingerprint_file(msg["copy"], msg.get("plate_index") or 0)
+            except Exception:
+                fp = None
+            st.update(fp=fp, stage="library", status="Checking your library")
+            self._push()
+            self._refresh_library(push=False)
+            printer = (as_list(g["ps"].get("printer_settings_id")) or [""])[0] or self._active_printer_name()
+            st["repeat"] = self._repeat_view(fp, printer, msg.get("path"))
             flexi = flexi_for(g, c.get("flexiDesigners") or [], msg.get("name"))
             req = build_request(g, rules, flexi, model, prov)
+            # A model already in the library reuses its saved answer (no AI call) unless the user asked
+            # for a fresh one; Reuse names the saved copy to take it from.
+            lib_hit = None
+            if msg.get("reuse"):
+                lib_hit = self._record_by_file(msg["reuse"])
+            elif not msg.get("force") and fp:
+                lib_hit = next((r for r in find_repeats(self._records, fp["fp"], printer)
+                                if (r.get("printer") or "") == (printer or "") and reuse_suggestion(r)), None)
+            lib_sug = reuse_suggestion(lib_hit) if lib_hit else None
             cache = self._load_cache()
-            hit = None if msg.get("force") else next((r for r in cache if r.get("key") == req["key"]), None)
-            if hit:
-                sug, meta = hit["suggestion"], {"model": hit.get("model"), "cost": hit.get("cost"), "cached": True}
+            hit = None if msg.get("force") or lib_sug else next((r for r in cache if r.get("key") == req["key"]), None)
+            if lib_sug:
+                sug = lib_sug
+                meta = {"model": lib_hit.get("model"), "cost": None, "cached": False, "source": "library",
+                        "library": {"file": lib_hit["file"], "saved_at": lib_hit.get("saved_at")}}
+            elif hit:
+                sug, meta = hit["suggestion"], {"model": hit.get("model"), "cost": hit.get("cost"), "cached": True, "source": "cache"}
             else:
                 if not key:
                     st.update(busy=False, status="", error=f"Add your {PROVIDERS[prov]['label']} API key in Settings first.")
                     self._push()
                     return
-                st["status"] = "Asking " + model_label(prov, model)
+                st.update(stage="ask", status="Asking " + model_label(prov, model))
                 self._push()
                 try:
                     r = ask_for_suggestion(prov, key, model, req)
@@ -3066,9 +3700,13 @@ if orca is not None:
                     self._push()
                     return
                 sug = r["suggestion"]
-                meta = {"model": r["model"], "cost": r["cost"], "cached": False}
+                meta = {"model": r["model"], "cost": r["cost"], "cached": False, "source": "ai"}
                 cache = [x for x in cache if x.get("key") != req["key"]] + [{"key": req["key"], "at": time.time(), "suggestion": sug, **{k: meta[k] for k in ("model", "cost")}}]
                 self._save_cache(cache)
+            st.update(stage="rules", status="Checking the answer against your rules")
+            self._push()
+            self._flight = {"suggestion": sug, "provider": prov, "name": msg.get("name"), "original": msg.get("path") or None,
+                            "fp": fp, "source": meta["source"], "from_file": (meta.get("library") or {}).get("file")}
             sp = g["facts"].get("support_paint", {}).get("painted_tris") if g["facts"].get("ok") else None
             rows = plan_rows(g["ps"], sug["settings"], {"rules": rules, "flexi": flexi, "supportPaint": sp, "structural": sug["structural"],
                                                        "machine": g["machine"]})
@@ -3077,7 +3715,8 @@ if orca is not None:
                             # What was assumed shows first under Watch, so the person knows what to check.
                             "watch": ["Assumed: " + a for a in g["machine"]["assumed"]] + list(sug.get("watch") or [])}
             st["result"].pop("settings", None)
-            st.update(busy=False, error=None, status="")
+            st["result"].pop("source", None)
+            st.update(busy=False, error=None, status="", stage=None, saved=None)
             self._push(fresh=True)
 
         def _apply(self, msg):
@@ -3091,11 +3730,38 @@ if orca is not None:
             st.update(busy=True, status="Applying to presets", error=None)
             self._push()
             rep = apply_to_presets(rows, st["ps"] or {})
+            done = [r for r in rows if any(a["key"] == r["key"] for a in rep["applied"])]
             for r in st["result"]["rows"]:
                 if r["status"] == "apply" and any(a["key"] == r["key"] for a in rep["applied"]):
                     r.update(status="same", reason="applied")
             st.update(busy=False, applied=rep, status="")
+            if done and self._queue_library_save(done):
+                st.update(busy=True, status="Saving an optimized copy to your library")
             self._push()
+            if self._pending_save:
+                self._post(type="save_library")  # the export itself has to run on the UI thread
+
+        def _queue_library_save(self, done_rows):
+            """Get the copy's path and record ready; the UI thread writes both."""
+            c = self._cfg()
+            fl = getattr(self, "_flight", None)
+            if c.get("autoSave") is False or not fl or not fl.get("fp"):
+                return False
+            lib = self._lib(c)
+            ps = self._state["ps"] or {}
+            printer = (as_list(ps.get("printer_settings_id")) or [""])[0]
+            try:
+                taken = self._fs_retry(lambda: os.listdir(lib) if os.path.isdir(lib) else [], "read your library folder")
+            except OSError:
+                taken = []
+            records = self._records
+            if fl.get("from_file"):  # reused from a saved copy: refresh that same copy
+                records = [r for r in records if r.get("file") == fl["from_file"]] + [r for r in records if r.get("file") != fl["from_file"]]
+            path = library_file_for(lib, fl.get("name"), printer, fl["fp"]["fp"], records, taken)
+            rec = build_record(path, fl.get("name"), ps, fl["fp"], fl["suggestion"], done_rows,
+                               fl["provider"], (self._state["result"] or {}).get("model"), fl["source"], fl.get("original"))
+            self._pending_save = {"path": path, "record": rec}
+            return True
 
         def _save_settings(self, msg):
             c = self._cfg()
@@ -3109,11 +3775,25 @@ if orca is not None:
             if err:
                 self._post(type="cfg", error=err)
                 return
+            lib_err = check_library_dir(msg.get("libraryDir"))
+            if lib_err:
+                self._post(type="cfg", error=lib_err)
+                return
+            lib_was = self._lib(c)
             c["house"], c["flexiDesigners"] = house, flexi
             if "target" in msg:
                 c["targetPrinter"] = str(msg.get("target") or "")
+            if "libraryDir" in msg:
+                c["libraryDir"] = str(msg.get("libraryDir") or "").strip()
+            if "autoSave" in msg:
+                c["autoSave"] = bool(msg.get("autoSave"))
             ok = self.save_config(json.dumps(c))
             done = "Saved." + (f" The first time you use {PROVIDERS[now]['label']}, Orca asks once to let the plugin reach {_host_name(now)}." if now != was else "")
+            if ok and self._lib(c) != lib_was:
+                done += " Orca asks once to let the plugin use the new library folder."
+                self._records = []
+                if self._q is not None:
+                    self._q.put({"cmd": "library"})
             self._post(type="cfg", message=done if ok else "", error=None if ok else "Orca could not save the settings.", reset=True)
             self._push()
 
@@ -3134,10 +3814,32 @@ if orca is not None:
             except AIError as e:
                 self._post(type="cfg", error=str(e))
 
+    class FlightAction(orca.script.ScriptPluginCapabilityBase):
+        """Flight as a script action (Plugins dialog, Speed Dial): flies the open plate in the panel."""
+
+        def get_name(self):
+            return "Flight"
+
+        def execute(self):
+            adv = _ADVISOR
+            if adv is None:
+                return orca.ExecutionResult.failure(orca.PluginResult.RecoverableError,
+                                                    "Turn on AI Settings Advisor in the Plugins dialog first.")
+            return adv.fly()
+
+        def on_cancelled(self):
+            adv = _ADVISOR
+            if adv is not None and adv.panel is not None:
+                adv.on_cancelled()
+
     @orca.plugin
     class AISettingsAdvisorPlugin(orca.base):
         def register_capabilities(self):
-            # One host, asked for once: the chosen provider's API. Nothing else leaves the computer.
-            # Switching provider later makes Orca ask once for the new host at the first call.
-            orca.request_permissions(network=[PROVIDERS[saved_provider(__file__)]["host"]])
+            # Network: one host, asked for once: the chosen provider's API. Nothing else leaves the
+            # computer. Switching provider later makes Orca ask once for the new host at the first call.
+            # Files: the library folder only (read and write inside it; create it in its parent when
+            # it is not there yet). The plugin's own work files live in its storage, which needs no grant.
+            orca.request_permissions(network=[PROVIDERS[saved_provider(__file__)]["host"]],
+                                     **library_permissions(saved_library_dir(__file__)))
             orca.register_capability(AISettingsAdvisor)
+            orca.register_capability(FlightAction)
