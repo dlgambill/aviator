@@ -1,6 +1,7 @@
 """Build an installable copy of the Aviator plugin.
 
-    python tools/build.py            -> dist/aviator.py and dist/aviator-<version>.zip
+    python tools/build.py            -> dist/aviator.py, dist/aviator-<version>.zip and
+                                        dist/aviator-companion.pyz (for slicers without plugins)
 
 OrcaSlicer installs a Python plugin from a single .py file (main menu > Plugins > Install local
 plugin). Aviator is one file with no dependencies, so the package is that file, checked:
@@ -80,7 +81,37 @@ def check(path: str = SRC) -> dict:
     return m
 
 
-def build(out_dir: str = os.path.join(ROOT, "dist")) -> list[str]:
+COMPANION_DIR = os.path.join(ROOT, "aviator_companion")
+COMPANION_MAIN = b"""import sys
+from aviator_companion.cli import main
+sys.exit(main())
+"""
+
+
+def build_companion(out_dir: str, version: str) -> str:
+    """dist/aviator-companion.pyz: aviator.py (the same core file the plugin installs) and the
+    aviator_companion package in one zip Python runs directly (python aviator-companion.pyz)."""
+    path = os.path.join(out_dir, "aviator-companion.pyz")
+    tmp = path + ".tmp"
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+        z.write(SRC, ENTRY)
+        for n in sorted(os.listdir(COMPANION_DIR)):
+            if n.endswith(".py"):
+                with open(os.path.join(COMPANION_DIR, n), "rb") as f:
+                    data = f.read()
+                compile(data, n, "exec")
+                z.writestr("aviator_companion/" + n, data)
+        z.writestr("__main__.py", COMPANION_MAIN)
+    with open(tmp, "rb") as f:
+        body = f.read()
+    with open(path, "wb") as f:
+        f.write(b"#!/usr/bin/env python3\n" + body)   # a zip may start with anything; this makes it runnable on macOS/Linux
+    os.remove(tmp)
+    os.chmod(path, 0o755)
+    return path
+
+
+def build(out_dir: str = os.path.join(ROOT, "dist"), companion: bool = False) -> list[str]:
     m = check(SRC)
     os.makedirs(out_dir, exist_ok=True)
     with open(SRC, "rb") as f:
@@ -94,15 +125,16 @@ def build(out_dir: str = os.path.join(ROOT, "dist")) -> list[str]:
         readme = os.path.join(ROOT, "README.md")
         if os.path.exists(readme):
             z.write(readme, "README.md")
-    return [py, zpath]
+    return [py, zpath] + ([build_companion(out_dir, m["version"])] if companion else [])
 
 
 if __name__ == "__main__":
     try:
-        files = build(sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "dist"))
+        files = build(sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "dist"), companion=True)
     except (ValueError, SyntaxError) as e:
         sys.exit(f"build failed: {e}")
     for p in files:
         with open(p, "rb") as f:
             print(f"{os.path.relpath(p, ROOT)}  sha256 {hashlib.sha256(f.read()).hexdigest()}")
     print("Install dist/aviator.py with Plugins > Install local plugin in OrcaSlicer 2.5.4 or newer.")
+    print("Other slicers: run  python dist/aviator-companion.pyz  (window) or add --help (command line).")
