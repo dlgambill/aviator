@@ -41,4 +41,4 @@ A typical analysis is about one to two cents with Claude Sonnet 5.5. If you anal
 
 ## Tests
 
-`python -m pytest tests` runs the offline tests (numpy and pytest needed). Point `ADVISOR_TESTDATA` at a folder with sample 3MFs to include the real-file tests.
+`python -m pytest tests` runs the offline tests (only pytest needed; the plugin itself uses the Python standard library alone). Point `ADVISOR_TESTDATA` at a folder with sample 3MFs to include the real-file tests.

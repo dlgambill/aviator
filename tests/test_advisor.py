@@ -89,6 +89,8 @@ def test_brief_on_real_files():
         req = A.build_request(g, A.house_conf({}), A.flexi_for(g, [], f), "claude-sonnet-5-5")
         assert req["content"][0]["type"] == "image" and "GEOMETRY" in req["content"][1]["text"]
         assert len(req["content"][1]["text"]) < 12000           # a brief, never the mesh
+    if not os.path.exists(os.path.join(DATA, "scorpion.3mf")):
+        return
     g = A.gather(os.path.join(DATA, "scorpion.3mf"), 0, "scorpion")
     assert A.flexi_for(g, [], "scorpion")["flexi"]
 
