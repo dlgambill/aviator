@@ -11,9 +11,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from test_geometry import _object, _sphere
 
-SRC = os.path.join(os.path.dirname(HERE), "ai_settings_advisor.py")
+SRC = os.path.join(os.path.dirname(HERE), "aviator.py")
 V, T = _sphere(0, 0, 20, 20, 24, 12)
-PS = {"printer_settings_id": "Snapmaker U1 (0.4 nozzle)", "print_settings_id": "0.20mm Standard",
+PS = {"printer_settings_id": "Generic Tool Changer (0.4 nozzle)", "print_settings_id": "0.20mm Standard",
       "filament_settings_id": ["PLA A"], "filament_type": ["PLA"], "brim_width": "0", "brim_type": "no_brim"}
 SUG = {"summary": "Tall ball", "settings": [{"key": "brim_width", "label": "Brim width", "value": "8 mm", "set": "8", "from": "0", "why": "small base"}],
        "structural": {"is": False, "why": None}, "watch": [], "orientation": None}
@@ -88,11 +88,11 @@ class FakeOrca:
             class printers:
                 @staticmethod
                 def preset_names():
-                    return ["Snapmaker U1 (0.4 nozzle)"]
+                    return ["Generic Tool Changer (0.4 nozzle)"]
 
                 @staticmethod
                 def selected_preset_name():
-                    return "Snapmaker U1 (0.4 nozzle)"
+                    return "Generic Tool Changer (0.4 nozzle)"
 
             class prints:
                 @staticmethod
@@ -141,8 +141,8 @@ def env(tmp_path, monkeypatch):
     spec = importlib.util.spec_from_file_location("aviator_under_test", SRC)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    mod.AISettingsAdvisorPlugin().register_capabilities()
-    adv = mod.AISettingsAdvisor()
+    mod.AviatorPlugin().register_capabilities()
+    adv = mod.Aviator()
     adv.on_load()
     lib = str(tmp_path / "Library")
     adv.save_config(json.dumps({"provider": "anthropic", "keys": {"anthropic": "sk-ant-" + "x" * 30}, "libraryDir": lib}))
@@ -189,7 +189,7 @@ def state(e):
 
 def test_registers_flight_action_and_library_permissions(env):
     names = [c().get_name() for c in env.fake.registered]
-    assert names == ["AI Settings Advisor", "Flight"]
+    assert names == ["Aviator", "Flight"]
     p = env.fake.permissions
     assert p["network"] == ["https://api.anthropic.com"]
     lib = env.mod.library_dir({})
@@ -212,7 +212,7 @@ def test_flight_asks_then_apply_saves_an_optimized_copy(env):
     assert env.fake.tx_log == [("process", [("brim_width", "8")])]
     answer_posts(env)
     files = sorted(os.listdir(env.lib))
-    assert files == ["Ball - Snapmaker U1 (0.4 nozzle).3mf", "Ball - Snapmaker U1 (0.4 nozzle).aviator.json"]
+    assert files == ["Ball - Generic Tool Changer (0.4 nozzle).3mf", "Ball - Generic Tool Changer (0.4 nozzle).aviator.json"]
     rec = json.loads(open(os.path.join(env.lib, files[1]), encoding="utf-8").read())
     assert rec["changed"] == [{"key": "brim_width", "label": "Brim width", "from": "0", "to": "8", "why": "small base"}]
     assert rec["model"] == "claude-sonnet-5-5" and rec["provider"] == "anthropic" and rec["source"] == "ai"
@@ -235,7 +235,7 @@ def test_second_flight_reuses_the_library_without_an_ai_call(env):
     page(env, "analyze", force=False)
     s = state(env)
     assert env.calls == []
-    assert s["result"]["library"]["file"] == "Ball - Snapmaker U1 (0.4 nozzle).3mf"
+    assert s["result"]["library"]["file"] == "Ball - Generic Tool Changer (0.4 nozzle).3mf"
     assert s["result"]["rows"][0]["status"] == "apply"   # checked against today's project and rules
     # Fly again forces a fresh answer
     page(env, "analyze", force=True)
@@ -254,7 +254,7 @@ def test_probe_recognizes_a_repeat_and_the_saved_copy(env):
     r = state(env)["repeat"]
     assert r and not r["is_copy"] and r["same_printer"] and r["reusable"] and r["changed"] == 1
     # opening the saved copy itself
-    env.fake.project["path"] = os.path.join(env.lib, "Ball - Snapmaker U1 (0.4 nozzle).3mf")
+    env.fake.project["path"] = os.path.join(env.lib, "Ball - Generic Tool Changer (0.4 nozzle).3mf")
     page(env, "probe")
     assert state(env)["repeat"]["is_copy"]
     # a different model is not a repeat
@@ -269,7 +269,7 @@ def test_reuse_button_takes_that_copys_answer(env):
     page(env, "apply", keys=["brim_width"])
     answer_posts(env)
     env.calls.clear()
-    page(env, "analyze", reuse="Ball - Snapmaker U1 (0.4 nozzle).3mf")
+    page(env, "analyze", reuse="Ball - Generic Tool Changer (0.4 nozzle).3mf")
     assert env.calls == [] and state(env)["result"]["library"]
 
 

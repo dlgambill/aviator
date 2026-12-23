@@ -3,15 +3,14 @@
 # dependencies = []
 #
 # [tool.orcaslicer.plugin]
-# name = "AI Settings Advisor"
-# description = "Aviator: press Flight to measure the plate, ask Claude, Gemini or OpenAI which settings it needs, apply the ones you tick, and keep an optimized copy in your library."
+# name = "Aviator"
+# description = "Press Flight to measure the plate, ask Claude, Gemini or OpenAI which settings it needs, apply the ones you tick, and keep an optimized copy in your library."
 # author = "Conduit Lab"
-# version = "0.4.0"
+# version = "0.5.0"
 # ///
-"""AI Settings Advisor - an OrcaSlicer 2.5 plugin.
+"""Aviator - an OrcaSlicer 2.5 plugin.
 
-A port of U1 Print Hub's 3MF settings suggester (modules/advisor.js, mesh3mf.js
-and the house rules in tuning.js) that runs inside the slicer instead of the Hub:
+One file, Python standard library only, nothing else to install or run:
 
   1. "Flight" writes a copy of the open project (unsaved edits included)
      to this plugin's own folder. The original project is never touched.
@@ -72,8 +71,8 @@ try:
 except ImportError:  # imported by the offline tests
     orca = None
 
-PLUGIN_VERSION = "0.4.0"
-PROMPT_VERSION = "advisor-plugin 0.3"  # 0.3: printer and filament context from the active presets
+PLUGIN_VERSION = "0.5.0"
+PROMPT_VERSION = "aviator 0.3"  # 0.3: printer and filament context from the active presets
 
 API_DEFAULT = "https://api.anthropic.com"
 API_VERSION = "2023-06-01"
@@ -130,7 +129,7 @@ MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,99}$")
 
 
 # =============================================================================
-# 3MF geometry (port of the Hub's modules/mesh3mf.js)
+# 3MF geometry
 # =============================================================================
 MAX_BYTES = 160 * 1024 * 1024  # uncompressed XML across all mesh files
 STEEP_DEG = 60   # normal angle from straight down; < 60 = leans more than 30 deg past vertical (Orca's default support threshold)
@@ -913,7 +912,7 @@ def model_brief_lines(name, facts, objects, ps, plate, flexi=None, ctx=None) -> 
         if f["paint"]["colors"]:
             p = f["paint"]
             # The paint codes are Orca's per-face segmentation strings, not colors, so their count
-            # is not reported as a color count (the Hub's brief does; it overstates).
+            # is not reported as a color count (it would overstate the colors).
             L.append(f"PAINT: {p['painted_pct']}% of faces are color-painted - multi-color by painting, not by separate objects")
         if f["support_paint"]["painted_tris"]:
             L.append(f"SUPPORT PAINT: {f['support_paint']['painted_tris']:,} faces carry support enforcers/blockers the designer painted - those supports are intended")
@@ -944,7 +943,7 @@ def model_brief_lines(name, facts, objects, ps, plate, flexi=None, ctx=None) -> 
 
 
 # =============================================================================
-# Guardrail + house rules (port of the Hub's modules/tuning.js)
+# Guardrail + house rules
 # =============================================================================
 def _num(lo, hi, integer=False, filament=False):
     return {"kind": "num", "lo": lo, "hi": hi, "int": integer, "filament": filament}
@@ -1009,11 +1008,11 @@ TUNE = {
     "fan_min_speed": _num(0, 100, True, True),
     "fan_max_speed": _num(0, 100, True, True),
     "slow_down_layer_time": _num(0, 60, True, True),
-    # Ported from the Hub (2.47.12-2.52.7). The temperature a parked tool head holds
+    # The temperature a parked tool head holds
     # while another prints (0 = cool by standby_temperature_delta instead).
     "idle_temperature": _num(0, 300, True, True),
     # How finely curves are cut into moves; a smooth, dense model at Orca's 0.012 mm
-    # can overload a printer's host computer (two of the Hub's printers shut down on one).
+    # can overload a printer's host computer and stop the print.
     "resolution": _num(0.005, 0.1),
     "enable_arc_fitting": _bool(),
     # Supports that come off clean.
@@ -1098,8 +1097,8 @@ def normalize(key, raw):
 #
 # PREFERENCES are the user's own house rules, edited in Settings. Each one is off
 # when blank. They are enforced here in code after the AI answers, not just stated
-# in the prompt: on 2026-10-25 the Hub's AI turned supports on for two flexi models
-# whose designers print them without any, though the prompt said not to.
+# in the prompt: models have turned supports on for flexi prints whose designers print them
+# without any, even when the prompt said not to.
 # -----------------------------------------------------------------------------
 PREF_KEYS = ("infill", "pattern", "minLayer", "primeVolume", "ribLength", "towerBrim", "brimGap", "primeTower", "idleTemp", "supports")
 PATTERNS = TUNE["sparse_infill_pattern"]["vals"]
@@ -1111,7 +1110,7 @@ PRIME_KEYS = {"prime_volume": ("primeVolume", "Prime volume (house)"),
               "prime_tower_brim_width": ("towerBrim", "Prime tower brim (house)")}
 
 # Settings a user can fix for every file ("force"). Only TUNE keys that are safe on any
-# file. Left out on purpose (as in the Hub): temperatures, fans and slow-down time
+# file. Left out on purpose: temperatures, fans and slow-down time
 # (they follow the material), enable_prime_tower (its own preference), and the keys
 # with their own preference (infill, pattern, prime tower size, brim gap).
 HOUSE_FORCE = [
@@ -1147,14 +1146,15 @@ FORCE_BY_KEY = {r["key"]: r for r in HOUSE_FORCE}
 
 # Preference sets, in the form Settings saves them (strings; blank = off).
 PREFS_OFF = {**{k: "" for k in PREF_KEYS}, "force": {}}
-# What AI Settings Advisor 0.3 did when nothing was saved. Used only for a config that
+# What the plugin did in 0.3 when nothing was saved. Used only for a config that
 # was saved by 0.3 without house rules, so an existing install keeps its behavior.
 PREFS_LEGACY = {**PREFS_OFF, "infill": "12", "pattern": "gyroid", "minLayer": "0.16", "brimGap": "0.2"}
 PRESETS = {
     "off": {"label": "None - the AI decides, inside the safety rules", "house": PREFS_OFF, "flexi": []},
-    "advisor03": {"label": "AI Settings Advisor 0.3 defaults", "house": PREFS_LEGACY, "flexi": []},
-    # Danny's U1 Print Hub house rules (config.json models.house on his PC, read 2026-12-23).
-    "farm": {"label": "Print farm (U1 Print Hub house rules)",
+    "v03": {"label": "Version 0.3 defaults", "house": PREFS_LEGACY, "flexi": []},
+    # A multi-head print farm's rules: low gyroid infill, a prime tower, outer-only brims, a parked
+    # head held warm, tree supports from the bed only, seams at the back.
+    "farm": {"label": "Print farm (multi-head printers)",
              "house": {**PREFS_OFF, "infill": "12", "pattern": "gyroid", "minLayer": "0.16", "primeTower": "1",
                        "primeVolume": "20", "ribLength": "4", "towerBrim": "3", "brimGap": "0.2", "idleTemp": "220",
                        "supports": "ai",
@@ -1323,8 +1323,7 @@ def _same(key, row, want):
 
 def house_rules(ps, settings, h):
     """ps: current settings; settings: the AI's rows; h: {rules, flexi, supportPaint, structural}.
-    Returns {settings (allowed to be written), notes [{key, value, reason}]}. Same order as the
-    Hub's houseRules: core, fixed settings, prime tower, tower size, brim, idle temperature,
+    Returns {settings (allowed to be written), notes [{key, value, reason}]}. Order: core, fixed settings, prime tower, tower size, brim, idle temperature,
     supports follow the AI, flexi marked no supports."""
     h = h or {}
     R = h.get("rules") or house_conf({})
@@ -1476,7 +1475,7 @@ def _prime_rules(ps, R, res):
 def brim_rules(ps, R, res):
     """A brim, when a part has one, is outer only with the user's gap. Whether there is one is the
     AI's brim_type when it set one, else the project's; no brim stays no brim, and the width stays
-    the AI's. The AI's own gap is replaced by the user's. Same rule as the Hub's 2.47.8."""
+    the AI's. The AI's own gap is replaced by the user's."""
     if R.get("brimGap") is None:
         return res
     settings, notes, ai_type = [], res["notes"], None
@@ -1525,7 +1524,7 @@ def _idle_rules(R, res, ctx=None):
 
 
 def _support_rules(ps, R, h, res):
-    """Supports: follow the AI (the Hub's 2.48.3).
+    """Supports: follow the AI.
       flexi                          -> supports off
       AI says on, project has them   -> the project's own support settings
       AI says on, project has none   -> on, with the AI's settings
@@ -1553,7 +1552,7 @@ def _support_rules(ps, R, h, res):
 
 def _flexi_off_rules(h, res):
     """A model the user marked "flexi - no supports" for this run prints with supports off, painted
-    ones too (the Hub's 2.48.2, from Designer Deck's checkbox). The panel does not offer the mark
+    ones too. The panel does not offer the mark
     yet; flexi_for() can pass it as flexi["noSupports"]."""
     if not (h.get("flexi") and h["flexi"].get("noSupports")):
         return res
@@ -2069,61 +2068,57 @@ def clear_key(c, provider):
         c.pop("api_key", None)
 
 
-def _find_provider(node, depth=0):
-    if depth > 6:
-        return None
-    if isinstance(node, str) and node[:1] == "{":
-        try:
-            node = json.loads(node)
-        except ValueError:
-            return None
-    if isinstance(node, dict):
-        if node.get("provider") in PROVIDERS and ("house" in node or "keys" in node):
-            return node["provider"]
-        for v in node.values():
-            hit = _find_provider(v, depth + 1)
-            if hit:
-                return hit
-    elif isinstance(node, list):
-        for v in node:
-            hit = _find_provider(v, depth + 1)
-            if hit:
-                return hit
-    return None
+# ---- saved settings in Orca's orca_plugins/config.json (read at load time) ----------------
+# Capability config is not reachable from register_capabilities(), so the load-time reads below
+# (which host and which folder to ask permission for, and the settings of the plugin's old name)
+# open Orca's config.json next to the installed plugin folder. Orca 2.5 keeps it as
+# {"config": [{"plugin_key", "capability", "capability_type", "plugin_version", "cap_config"}]};
+# an entry outlives uninstalling its plugin. Anything unexpected falls back to the defaults.
+
+CAPABILITY_NAME = "Aviator"
+# Earlier releases were called "AI Settings Advisor". Orca keys saved settings by plugin file and
+# capability name, so a renamed plugin starts empty; its first load copies the old settings over.
+LEGACY_CAPABILITY_NAMES = ("AI Settings Advisor",)
 
 
-def saved_provider(plugin_file):
-    """The provider saved in Settings, read at load time so Orca asks for that host only.
+def plugin_key_for(plugin_file):
+    """Orca's key for a local plugin: the file stem reduced to letters, digits, _, - and ."""
+    stem = os.path.splitext(os.path.basename(str(plugin_file or "")))[0]
+    return re.sub(r"[^A-Za-z0-9_.-]", "", stem)
 
-    Capability config is not reachable from register_capabilities(), so this reads Orca's
-    orca_plugins/config.json next to the installed plugin folder. Anything unexpected falls back to
-    the default; a provider switched later is covered by Orca's runtime prompt on the first call.
-    """
+
+def read_plugin_config(plugin_file):
+    """Orca's orca_plugins/config.json as parsed JSON, or None."""
     try:
         path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(plugin_file))), "config.json")
         with open(path, "r", encoding="utf-8") as f:
-            return _find_provider(json.load(f)) or PROVIDER_DEFAULT
+            return json.load(f)
     except Exception:
-        return PROVIDER_DEFAULT
+        return None
+
+
+def _as_dict(v):
+    if isinstance(v, str) and v[:1] == "{":
+        try:
+            v = json.loads(v)
+        except ValueError:
+            return None
+    return v if isinstance(v, dict) else None
+
+
+def _looks_like_ours(node):
+    return isinstance(node, dict) and (
+        (node.get("provider") in PROVIDERS and ("house" in node or "keys" in node)) or bool(node.get("api_key")))
 
 
 def _find_settings(node, depth=0):
-    """The capability's saved settings inside Orca's plugin config.json, wherever they sit."""
+    """Fallback for a config.json in an unknown layout: the first dict that looks like ours."""
     if depth > 6:
         return None
-    if isinstance(node, str) and node[:1] == "{":
-        try:
-            node = json.loads(node)
-        except ValueError:
-            return None
-    if isinstance(node, dict):
-        if node.get("provider") in PROVIDERS and ("house" in node or "keys" in node):
-            return node
-        kids = node.values()
-    elif isinstance(node, list):
-        kids = node
-    else:
-        return None
+    node = _as_dict(node) if isinstance(node, str) else node
+    if _looks_like_ours(node):
+        return node
+    kids = node.values() if isinstance(node, dict) else node if isinstance(node, list) else ()
     for v in kids:
         hit = _find_settings(v, depth + 1)
         if hit is not None:
@@ -2131,15 +2126,62 @@ def _find_settings(node, depth=0):
     return None
 
 
-def saved_library_dir(plugin_file):
-    """The library folder saved in Settings, read at load time (like saved_provider) so Orca asks
-    for that folder only."""
-    try:
-        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(plugin_file))), "config.json")
-        with open(path, "r", encoding="utf-8") as f:
-            return library_dir(_find_settings(json.load(f)) or {})
-    except Exception:
-        return library_dir({})
+def stored_settings(root, names=None, plugin_key=None):
+    """(capability name, saved settings) for the first of names that has an entry in config.json,
+    preferring this plugin's own key; (None, None) when there is none. Without names: Aviator,
+    then the old names."""
+    names = tuple(names or (CAPABILITY_NAME,) + LEGACY_CAPABILITY_NAMES)
+    entries = root.get("config") if isinstance(root, dict) else None
+    if isinstance(entries, list):
+        for name in names:
+            hits = [e for e in entries if isinstance(e, dict) and e.get("capability") == name
+                    and str(e.get("capability_type") or "script").lower() in ("script", "unknown", "")]
+            hits.sort(key=lambda e: e.get("plugin_key") != plugin_key)
+            for e in hits:
+                cfg = _as_dict(e.get("cap_config"))
+                if cfg is not None:
+                    return name, cfg
+        return None, None
+    hit = _find_settings(root)  # an older or unknown layout
+    return (names[0], hit) if hit is not None else (None, None)
+
+
+def legacy_settings(root, plugin_key=None):
+    """The old plugin's saved settings when Aviator has none of its own yet, else None."""
+    name, cfg = stored_settings(root, plugin_key=plugin_key)
+    if name in LEGACY_CAPABILITY_NAMES and cfg:
+        return dict(cfg)
+    return None
+
+
+def migrate_config(stored, legacy, version=""):
+    """What the capability should start with. stored: its own config ({} if never saved); legacy:
+    legacy_settings(); version: get_config_version(), empty when the config was never saved (so a
+    config reset to defaults later is not filled in again). -> (config, migrated?)"""
+    stored = stored if isinstance(stored, dict) else {}
+    if stored or version or not legacy:
+        return stored, False
+    c = json.loads(json.dumps(legacy))
+    c["migratedFrom"] = LEGACY_CAPABILITY_NAMES[0]
+    return c, True
+
+
+def saved_provider(plugin_file, root=None):
+    """The provider saved in Settings, so Orca asks for that host only at load. A provider switched
+    later is covered by Orca's runtime prompt on the first call."""
+    root = read_plugin_config(plugin_file) if root is None else root
+    p = _stored_for(plugin_file, root).get("provider")
+    return p if p in PROVIDERS else PROVIDER_DEFAULT
+
+
+def _stored_for(plugin_file, root):
+    return stored_settings(root, plugin_key=plugin_key_for(plugin_file))[1] or {}
+
+
+def saved_library_dir(plugin_file, root=None):
+    """The library folder saved in Settings, read at load time so Orca asks for that folder only."""
+    root = read_plugin_config(plugin_file) if root is None else root
+    return library_dir(_stored_for(plugin_file, root))
 
 
 # =============================================================================
@@ -2181,23 +2223,27 @@ def legacy_target(c) -> bool:
     return "targetPrinter" not in c and any(k in c for k in ("api_key", "model", "keys", "models", "house", "flexiDesigners", "provider"))
 
 
+# 0.3 converted every project to one printer when none was chosen; only a config saved by 0.3
+# keeps that default.
+LEGACY_TARGET = "snapmaker u1"
+
+
 def resolve_target(cfg_value, names, legacy=False):
     """The printer preset Analyze switches to. "" or not set -> none (keep the project's printer,
     whatever it is); a saved name -> that name if Orca still has it. legacy (a 0.3 config that never
-    saved a target): 0.3's default, the first Snapmaker U1 0.4 preset Orca offers."""
+    saved a target): 0.3's default, the first 0.4 preset of the printer 0.3 was built for."""
     names = [str(n) for n in names or []]
     if cfg_value is None and not legacy:
         return ""
     if cfg_value is None:
-        u1 = [n for n in names if "snapmaker u1" in n.lower()]
-        return next((n for n in u1 if "0.4" in n), u1[0] if u1 else "")
+        first = [n for n in names if LEGACY_TARGET in n.lower()]
+        return next((n for n in first if "0.4" in n), first[0] if first else "")
     v = str(cfg_value)
     return v if v in names else ""
 
 
 # =============================================================================
 # Convert a project to the target printer, keeping the designer's colors
-# (port of the Hub's modules/u1convert.js, "Convert to U1", verified there)
 # =============================================================================
 # Orca's own printer switch resets every filament slot's color when the slot's
 # preset is replaced, so a painted Bambu model turns one color. Instead the
@@ -2448,7 +2494,7 @@ def template_name(target):
 def converted_name(target_model):
     """One fixed file per target printer. Orca grants a plugin's launch command verbatim, so a fixed
     path means the "open this file" prompt is answered once, not once per model."""
-    short = re.sub(r"^Snapmaker\s+", "", str(target_model or "converted")).strip() or "converted"
+    short = str(target_model or "converted").strip() or "converted"
     return re.sub(r'[<>:"/\\|?*]+', "_", f"Converted to {short}.3mf")
 
 
@@ -3000,7 +3046,7 @@ function convNote(){
   let t='Converted a copy from '+esc(c.printer.from)+' to '+esc(c.printer.to)+(c.colors&&c.colors.length?', keeping the project\'s '+c.colors.length+' slot colors':'')+'.';
   if(c.mismatched&&c.mismatched.length) t+=' Filament type changed: '+c.mismatched.map(x=>'slot '+x.slot+' '+esc(x.was)+' to '+esc(x.now)).join(', ')+'.';
   if(c.over) t+=' <b>It uses '+c.over+' colors and the printer has '+c.heads+' heads.</b> All '+c.over+' came across - in Orca, merge colors that can share a head, reassign parts, or keep them all and print with filament swaps.';
-  return '<div class="note">'+t+' It opens as Converted to '+esc(c.printer.to.replace(/^Snapmaker\s+/,''))+'; use Save As to keep it with your models (the next conversion reuses that file).</div>';
+  return '<div class="note">'+t+' It opens as Converted to '+esc(c.printer.to)+'; use Save As to keep it with your models (the next conversion reuses that file).</div>';
 }
 function tick(){ if(S&&S.busy){ $('status').textContent=(S.status||'Working')+' '+Math.round((Date.now()-t0)/1000)+' s'; } }
 function render(){
@@ -3021,7 +3067,7 @@ function fillProvider(){
   const p=provOf(prov); if(!p) return;
   $('keylabel').textContent=p.label+' API key';
   $('key').placeholder=p.placeholder;
-  $('keyhint').textContent=p.key_set?('Using '+(p.key_source==='env'?p.env+' from the environment':'the saved key')+' ending in '+p.key_tail+'. Stored only on this computer, never shown again.'):('No key yet. It stays on this computer and is only sent to '+p.host+'.');
+  $('keyhint').textContent=p.key_set?('Using '+(p.key_source==='env'?p.env+' from the environment':'the saved key')+' ending in '+p.key_tail+'. Kept on this computer only, in the plugin settings file Orca keeps (not encrypted), and never shown again.'):('No key yet. It stays on this computer (in the plugin settings file Orca keeps, not encrypted) and is only sent to '+p.host+'.');
   $('clearkey').hidden=p.key_source!=='saved';
 }
 function fillModels(){
@@ -3165,30 +3211,48 @@ def apply_to_presets(rows, ps):
 PERM_RETRY_S = 2.0     # off the UI thread Orca refuses the first blocked call and asks;
 PERM_RETRY_MAX = 30    # retry this often (about a minute) so the user's Yes takes effect
 
-_ADVISOR = None        # the panel capability, so the Flight script action can reach it
+_AVIATOR = None        # the panel capability, so the Flight script action can reach it
+_LEGACY_CFG = None     # settings saved under the old name, read at load (see migrate_config)
 
 if orca is not None:
 
-    class AISettingsAdvisor(orca.script.ScriptPluginCapabilityBase):
+    class Aviator(orca.script.ScriptPluginCapabilityBase):
         panel = None
         _q = None
         _cancelled = False
         _auto_fly = False
 
         def get_name(self):
-            return "AI Settings Advisor"   # an identity: renaming it loses the saved settings
+            return CAPABILITY_NAME   # an identity: Orca keys the saved settings by it
 
         def on_load(self):
-            global _ADVISOR
-            _ADVISOR = self
+            global _AVIATOR
+            _AVIATOR = self
+            self._migrate()
+
+        def _migrate(self):
+            """First load after the rename: copy the settings saved under the old name (house rules,
+            library folder, provider, keys and models) into this capability's own config, once."""
+            if getattr(self, "_migrated", False):
+                return
+            self._migrated = True
+            try:
+                stored = json.loads(self.get_config() or "{}")
+                version = self.get_config_version() if hasattr(self, "get_config_version") else ""
+            except Exception:
+                return
+            c, moved = migrate_config(stored, _LEGACY_CFG, version)
+            if moved:
+                self.save_config(json.dumps(c))
 
         def on_unload(self):
-            global _ADVISOR
-            if _ADVISOR is self:
-                _ADVISOR = None
+            global _AVIATOR
+            if _AVIATOR is self:
+                _AVIATOR = None
 
         # ---- config -----------------------------------------------------------
         def _cfg(self):
+            self._migrate()
             try:
                 c = json.loads(self.get_config() or "{}")
             except ValueError:
@@ -3251,9 +3315,9 @@ if orca is not None:
         def run_panel(self, auto_fly=False):
             if self.panel is not None and self.panel.is_open():
                 self.panel.show()
-                return orca.ExecutionResult.success("AI Settings Advisor is already open.")
-            global _ADVISOR
-            _ADVISOR = self
+                return orca.ExecutionResult.success("Aviator is already open.")
+            global _AVIATOR
+            _AVIATOR = self
             self._auto_fly = bool(auto_fly)
             q = queue.Queue()
             self._setup(q)
@@ -3263,14 +3327,14 @@ if orca is not None:
                 while True:
                     msg = q.get()
                     if self._cancelled or msg.get("cmd") == "close":
-                        return orca.ExecutionResult.success("AI Settings Advisor closed.")
+                        return orca.ExecutionResult.success("Aviator closed.")
                     try:
                         self._handle(msg)
                     except Exception as e:  # keep the panel alive whatever one command does
                         self._state.update(busy=False, stage=None, error=f"{type(e).__name__}: {e}")
                         self._push()
             except Exception as e:
-                return orca.ExecutionResult.failure(orca.PluginResult.RecoverableError, f"AI Settings Advisor failed: {e}")
+                return orca.ExecutionResult.failure(orca.PluginResult.RecoverableError, f"Aviator failed: {e}")
             finally:
                 if self._q is q:
                     self._q = None
@@ -3365,7 +3429,7 @@ if orca is not None:
                         return
                     if target and self._active_printer != target and not msg.get("switched"):
                         # Not set up for the target printer. Orca's own switch would reset every slot's
-                        # color, so convert a copy instead (Convert to U1) and open that.
+                        # color, so convert a copy instead and open that.
                         original = os.path.join(self._work, "original.3mf")
                         self._state.update(busy=True, error=None, status="Converting a copy to " + target, applied=None)
                         self._push()
@@ -3821,25 +3885,30 @@ if orca is not None:
             return "Flight"
 
         def execute(self):
-            adv = _ADVISOR
+            adv = _AVIATOR
             if adv is None:
                 return orca.ExecutionResult.failure(orca.PluginResult.RecoverableError,
-                                                    "Turn on AI Settings Advisor in the Plugins dialog first.")
+                                                    "Turn on Aviator in the Plugins dialog first.")
             return adv.fly()
 
         def on_cancelled(self):
-            adv = _ADVISOR
+            adv = _AVIATOR
             if adv is not None and adv.panel is not None:
                 adv.on_cancelled()
 
     @orca.plugin
-    class AISettingsAdvisorPlugin(orca.base):
+    class AviatorPlugin(orca.base):
         def register_capabilities(self):
             # Network: one host, asked for once: the chosen provider's API. Nothing else leaves the
             # computer. Switching provider later makes Orca ask once for the new host at the first call.
             # Files: the library folder only (read and write inside it; create it in its parent when
             # it is not there yet). The plugin's own work files live in its storage, which needs no grant.
-            orca.request_permissions(network=[PROVIDERS[saved_provider(__file__)]["host"]],
-                                     **library_permissions(saved_library_dir(__file__)))
-            orca.register_capability(AISettingsAdvisor)
+            # Settings saved by the old "AI Settings Advisor" plugin are read here too, so a renamed
+            # install asks for the same host and folder and keeps its settings (see migrate_config).
+            global _LEGACY_CFG
+            root = read_plugin_config(__file__)
+            _LEGACY_CFG = legacy_settings(root, plugin_key_for(__file__))
+            orca.request_permissions(network=[PROVIDERS[saved_provider(__file__, root)]["host"]],
+                                     **library_permissions(saved_library_dir(__file__, root)))
+            orca.register_capability(Aviator)
             orca.register_capability(FlightAction)

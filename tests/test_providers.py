@@ -6,7 +6,7 @@ prove the live APIs accept these requests: that needs a real key for each provid
 import io, json, os, socket, sys, urllib.error
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import pytest
-import ai_settings_advisor as A
+import aviator as A
 
 SHEET = {"summary": "needs a brim", "settings": [{"key": "brim_width", "label": "Brim width", "value": "8 mm", "set": "8",
                                                   "from": "5 mm", "why": "tall part on a small base"}],
