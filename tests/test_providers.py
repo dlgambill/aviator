@@ -215,7 +215,7 @@ def test_malformed_answer(net, prov):
     net["answers"].append(OK[prov](text="Sorry, here are some thoughts but no JSON at all."))
     with pytest.raises(A.AIError) as e:
         A.ask_for_suggestion(prov, "k" * 30, A.PROVIDERS[prov]["default"], REQ)
-    assert e.value.kind == "malformed" and "Ask again" in str(e.value)
+    assert e.value.kind == "malformed" and "Fly again" in str(e.value)
     net["answers"].append("<html>502 Bad Gateway</html>")              # not JSON at all
     with pytest.raises(A.AIError) as e:
         A.ask_ai(prov, "k" * 30, "m", "s", "t")
