@@ -11,7 +11,9 @@ API keys are stored in this file in plain text, not encrypted. On macOS and Linu
 created readable by the owner only; on Windows it inherits the profile folder's permissions.
 """
 import json
+import ntpath
 import os
+import posixpath
 import sys
 
 from . import core
@@ -20,20 +22,24 @@ FILE_NAME = "companion.json"
 
 
 def config_dir(env=None, platform=None, home=None):
+    """The settings folder for that OS. Paths are built with that OS's own separators, so the
+    answer for macOS or Linux is the same whichever computer asks (the tests run on all three)."""
     env = os.environ if env is None else env
     platform = platform or sys.platform
     home = home or os.path.expanduser("~")
     if platform.startswith("win"):
-        base = env.get("APPDATA") or os.path.join(home, "AppData", "Roaming")
-        return os.path.join(base, "Aviator")
+        base = env.get("APPDATA") or ntpath.join(home, "AppData", "Roaming")
+        return ntpath.join(base, "Aviator")
     if platform == "darwin":
-        return os.path.join(home, "Library", "Application Support", "Aviator")
-    return os.path.join(env.get("XDG_CONFIG_HOME") or os.path.join(home, ".config"), "aviator")
+        return posixpath.join(home, "Library", "Application Support", "Aviator")
+    return posixpath.join(env.get("XDG_CONFIG_HOME") or posixpath.join(home, ".config"), "aviator")
 
 
 def config_path(env=None, platform=None, home=None):
     env = os.environ if env is None else env
-    return env.get("AVIATOR_COMPANION_CONFIG") or os.path.join(config_dir(env, platform, home), FILE_NAME)
+    d = config_dir(env, platform, home)
+    pm = ntpath if (platform or sys.platform).startswith("win") else posixpath
+    return env.get("AVIATOR_COMPANION_CONFIG") or pm.join(d, FILE_NAME)
 
 
 def load(path=None):

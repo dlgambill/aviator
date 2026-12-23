@@ -33,6 +33,8 @@ def sheet_lines(flight):
     src = {"library": "reused from your library (no AI call)", "cache": "same answer as last time (no AI call)"}.get(flight["source_kind"])
     who = core.model_label(flight["provider"], res.get("model")) if res.get("model") else core.PROVIDERS[flight["provider"]]["label"]
     L.append(f"{flight['name']}  ·  {flight['printer'] or 'printer not named'}  ·  {src or who}")
+    if (flight.get("made") or {}).get("note"):
+        L.append(flight["made"]["note"])
     if res.get("cost") is not None:
         L.append(f"Cost: about ${res['cost']:.3f}")
     if flight.get("repeat") and flight["source_kind"] != "library":
@@ -192,12 +194,13 @@ def cmd_config(args, c):
         _out(KEY_WARNING.format(path=args.config))
         return 0
     if args.action == "set-presets":
-        for p in [args.machine, args.process] + list(args.filament or []):
-            if p and not os.path.isfile(p):
-                raise engine.FlightError(f"{p} does not exist")
+        if not args.machine:
+            raise engine.FlightError("Give at least the printer: config set-presets --machine \"<preset name or .json file>\"")
+        # A file path or a preset name as the slicer shows it; names are looked up when you fly.
         c["presets"] = {"machine": args.machine, "process": args.process, "filaments": list(args.filament or [])}
         config.save(c, args.config)
-        _out("Presets saved for STL and STEP files.")
+        _out("Presets saved for STL and STEP files. Aviator follows each preset back to the slicer's own "
+             "system presets and hands the command line complete copies.")
         return 0
     return 2
 

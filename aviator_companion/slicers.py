@@ -11,7 +11,9 @@ the slicer's published packages; the rest are the usual locations, and a manual 
 """
 import glob
 import json
+import ntpath
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -22,6 +24,7 @@ from . import core
 
 FLAVORS = {
     "orca": {
+        "data": ["OrcaSlicer"],   # its data folder name (user and system presets)
         "label": "OrcaSlicer",
         "exe": {"win": ["OrcaSlicer\\orca-slicer.exe"],                                   # verified (U1 Print Hub)
                 "mac": ["OrcaSlicer.app"], "linux": ["orca-slicer", "OrcaSlicer"]},
@@ -34,6 +37,7 @@ FLAVORS = {
         "plugins_from": (2, 5),   # OrcaSlicer 2.5 and newer can run the Aviator plugin instead
     },
     "snapmaker": {
+        "data": ["Snapmaker_Orca", "Snapmaker Orca", "SnapmakerOrca"],   # its data folder name (user and system presets)
         "label": "Snapmaker Orca",
         "exe": {"win": ["Snapmaker_Orca\\snapmaker-orca.exe"],                            # verified (U1 Print Hub)
                 "mac": ["Snapmaker Orca.app", "Snapmaker_Orca.app"], "linux": ["snapmaker-orca", "Snapmaker_Orca"]},
@@ -45,6 +49,7 @@ FLAVORS = {
         "plugins_from": None,
     },
     "flashforge": {
+        "data": ["Flash Studio", "FlashStudio", "Orca-Flashforge"],   # its data folder name (user and system presets)
         "label": "Flash Studio / Orca-Flashforge",
         "exe": {"win": ["Flash Studio\\flash-studio.exe", "Flashforge\\Flash Studio\\flash-studio.exe",
                         "Orca-Flashforge\\orca-flashforge.exe", "Flashforge\\Orca-Flashforge\\orca-flashforge.exe"],
@@ -58,6 +63,7 @@ FLAVORS = {
         "plugins_from": None,
     },
     "bambu": {
+        "data": ["BambuStudio"],   # its data folder name (user and system presets)
         "label": "Bambu Studio",
         "exe": {"win": ["Bambu Studio\\bambu-studio.exe"],
                 "mac": ["BambuStudio.app", "Bambu Studio.app"], "linux": ["bambu-studio", "BambuStudio"]},
@@ -77,6 +83,11 @@ ORDER = ("snapmaker", "flashforge", "bambu", "orca")
 def os_key(platform=None):
     p = platform or sys.platform
     return "win" if p.startswith("win") else "mac" if p == "darwin" else "linux"
+
+
+def path_module(platform=None):
+    """ntpath or posixpath: paths for that OS, built the same on whichever computer runs this."""
+    return ntpath if os_key(platform) == "win" else posixpath
 
 
 # ---- which slicer wrote this project --------------------------------------------------------
@@ -184,8 +195,9 @@ def filter_rows(rows, flavor, ps):
 
 # ---- finding installed slicers ---------------------------------------------------------------
 def _win_roots(env):
+    pm = ntpath
     roots = [env.get("ProgramFiles"), env.get("ProgramW6432"), env.get("ProgramFiles(x86)"),
-             os.path.join(env.get("LOCALAPPDATA") or "", "Programs") if env.get("LOCALAPPDATA") else None,
+             pm.join(env.get("LOCALAPPDATA") or "", "Programs") if env.get("LOCALAPPDATA") else None,
              "C:\\Program Files"]
     out = []
     for r in roots:
@@ -199,6 +211,7 @@ def detect(env=None, platform=None, exists=os.path.exists, which=shutil.which, g
     env = os.environ if env is None else env
     osk = os_key(platform)
     home = home or os.path.expanduser("~")
+    pm = path_module(platform)
     found = []
 
     def add(fl, p):
@@ -209,13 +222,13 @@ def detect(env=None, platform=None, exists=os.path.exists, which=shutil.which, g
         if osk == "win":
             for root in _win_roots(env):
                 for rel in f["exe"]["win"]:
-                    p = os.path.join(root, rel)
+                    p = pm.join(root, rel)
                     if exists(p):
                         add(fl, p)
         elif osk == "mac":
-            for root in ("/Applications", os.path.join(home, "Applications")):
+            for root in ("/Applications", pm.join(home, "Applications")):
                 for app in f["exe"]["mac"]:
-                    p = os.path.join(root, app)
+                    p = pm.join(root, app)
                     if exists(p):
                         add(fl, p)
         else:
@@ -223,12 +236,12 @@ def detect(env=None, platform=None, exists=os.path.exists, which=shutil.which, g
                 p = which(name)
                 if p:
                     add(fl, p)
-            for d in (os.path.join(home, "Applications"), os.path.join(home, "Downloads"), os.path.join(home, ".local", "bin")):
-                for p in sorted(globber(os.path.join(d, f["appimage"]))):
+            for d in (pm.join(home, "Applications"), pm.join(home, "Downloads"), pm.join(home, ".local", "bin")):
+                for p in sorted(globber(pm.join(d, f["appimage"]))):
                     add(fl, p)
             if f.get("flatpak"):
-                for base in ("/var/lib/flatpak/app", os.path.join(home, ".local/share/flatpak/app")):
-                    if exists(os.path.join(base, f["flatpak"])):
+                for base in ("/var/lib/flatpak/app", pm.join(home, ".local/share/flatpak/app")):
+                    if exists(pm.join(base, f["flatpak"])):
                         add(fl, "flatpak:" + f["flatpak"])
     return found
 
@@ -271,12 +284,23 @@ def open_in_slicer(exe, path, popen=subprocess.Popen, platform=None):
 MODEL_EXTS = (".stl", ".step", ".stp", ".obj")
 
 
+class ImportFailed(RuntimeError):
+    """The slicer's command line did not make a project. kind: "crash" (it died: a signal or an
+    access violation), "version" (the file is from a newer slicer), or "error" (it refused, with
+    the reason it gave)."""
+
+    def __init__(self, kind, message, detail=""):
+        super().__init__(message)
+        self.kind, self.detail = kind, detail
+
+
 def import_command(exe, model, out_3mf, presets, platform=None):
     """argv that turns an STL / STEP / OBJ into a 3MF project with the slicer's own command line:
-    machine and process presets, one filament preset per slot, arranged on the plate, not sliced."""
+    machine and process presets, one filament preset per slot, arranged on the plate, not sliced.
+    presets holds file paths of complete presets (see presets.write_set)."""
     if os_key(platform) == "mac" and exe.rstrip("/").endswith(".app"):
-        name = os.path.splitext(os.path.basename(exe.rstrip("/")))[0]
-        exe = os.path.join(exe, "Contents", "MacOS", name)
+        name = posixpath.splitext(posixpath.basename(exe.rstrip("/")))[0]
+        exe = posixpath.join(exe, "Contents", "MacOS", name)
     base = ["flatpak", "run", exe[8:]] if exe.startswith("flatpak:") else [exe]
     argv = base + ["--arrange", "1"]
     settings = [p for p in (presets.get("machine"), presets.get("process")) if p]
@@ -288,20 +312,103 @@ def import_command(exe, model, out_3mf, presets, platform=None):
     return argv + ["--export-3mf", str(out_3mf), str(model)]
 
 
+# Windows reports a crashed program through an NTSTATUS exit code (0xC0000005 access violation,
+# 0xC0000409 stack buffer overrun, 0x80000003 breakpoint, ...); POSIX through a negative code (the
+# signal), or 128 + the signal when a wrapper such as flatpak passes it on.
+_CRASH_SIGNALS = {4, 6, 7, 8, 11}   # SIGILL, SIGABRT, SIGBUS, SIGFPE, SIGSEGV
+
+
+def is_crash(returncode, platform=None):
+    if returncode is None or returncode == 0:
+        return False
+    if os_key(platform) == "win":
+        u = returncode & 0xFFFFFFFF
+        return u >= 0xC0000000 or u == 0x80000003
+    return returncode < 0 or (returncode - 128) in _CRASH_SIGNALS
+
+
+_GENERIC = re.compile(r"found error, exit|^\s*$|^run:? *$", re.I)
+_VERSION_RE = re.compile(r"File Version\s+(\S+)\s+not supported by current cli version\s+(\S+)", re.I)
+_REASONS = (
+    (re.compile(r"process not compatible with printer", re.I),
+     "The process preset is not made for this printer. Pick a process preset of the same printer."),
+    (re.compile(r"unknown config type", re.I),
+     "A preset file has no type. Aviator writes complete presets, so this one came from somewhere else."),
+    (re.compile(r"can not find setting file|input files to the slicer are not found", re.I),
+     "The slicer could not find one of the files it was given."),
+    (re.compile(r"not compatible with the 3mf|printer is not supported", re.I),
+     "The slicer refused the printer for this project."),
+    (re.compile(r"Loading setting file .* failed|preset file is invalid", re.I),
+     "The slicer could not read one of the preset files."),
+    (re.compile(r"model file to the slicer can not be parsed|load.*model.*fail", re.I),
+     "The slicer could not read the model file."),
+)
+
+
+def failure_reason(text):
+    """(kind, plain message, the slicer's own words) from what the command line printed and
+    logged, or (None, None, last lines) when nothing is recognized."""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip() and not _GENERIC.search(ln)]
+    m = _VERSION_RE.search(text or "")
+    if m:
+        return ("version", f"The file was saved by a newer slicer (file version {m.group(1)}) than this slicer's "
+                f"command line understands ({m.group(2)}). Update the slicer to the version that saved it, or open "
+                "the file in that newer slicer and save it as a project, then fly the project.", m.group(0))
+    for rx, msg in _REASONS:
+        hit = next((ln for ln in lines if rx.search(ln)), None)
+        if hit:
+            return "error", msg, hit
+    return None, None, "\n".join(lines[-6:])
+
+
+def _logs(folder):
+    out = []
+    for p in sorted(glob.glob(os.path.join(folder, "*.log"))) + [os.path.join(folder, "result.json")]:
+        try:
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                t = f.read()
+        except OSError:
+            continue
+        if p.endswith("result.json"):
+            try:
+                t = str(json.loads(t).get("error_string") or "")
+            except ValueError:
+                pass
+        out.append(t)
+    return "\n".join(out)
+
+
 def import_model(exe, model, out_3mf, presets, run=subprocess.run, timeout=300, platform=None):
     """Run the slicer's command line to make a 3MF project from a model file. Returns out_3mf, or
-    raises RuntimeError with what the slicer printed. The slicer must not already be open (a
-    running copy can take the request over and nothing is written)."""
+    raises ImportFailed. It runs in a temporary folder of its own, so the log the slicer writes to
+    its working folder (00000.log) never lands in yours; the reason in that log is reported."""
+    import tempfile
     if os.path.exists(out_3mf):
         os.remove(out_3mf)
-    argv = import_command(exe, model, out_3mf, presets or {}, platform)
-    try:
-        r = run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise RuntimeError(f"Could not run {exe}: {e}") from None
-    if not os.path.exists(out_3mf):
-        tail = "\n".join(((r.stdout or "") + "\n" + (r.stderr or "")).strip().splitlines()[-8:])
-        raise RuntimeError("The slicer did not write a project (exit code {}). Close the slicer if it is open and try again, "
-                           "or open the model in the slicer, save it as a project (.3mf) and fly that.{}".format(
-                               r.returncode, ("\n" + tail) if tail else ""))
-    return out_3mf
+    # Absolute paths: the command line runs in a folder of its own.
+    argv = import_command(exe, os.path.abspath(model), os.path.abspath(out_3mf), presets or {}, platform)
+    label = ntpath.basename(str(exe).rstrip("\\/")) or str(exe)
+    with tempfile.TemporaryDirectory(prefix="aviator-cli-") as work:
+        try:
+            r = run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, cwd=work)
+        except subprocess.TimeoutExpired:
+            raise ImportFailed("error", f"{label} did not finish within {timeout // 60} minutes.") from None
+        except OSError as e:
+            raise ImportFailed("error", f"Could not run {exe}: {e}") from None
+        said = "\n".join([r.stdout or "", r.stderr or "", _logs(work)])
+    ok = r.returncode == 0 and os.path.exists(out_3mf)
+    if ok:
+        return out_3mf
+    if os.path.exists(out_3mf):
+        os.remove(out_3mf)   # a half-written project is not one
+    if is_crash(r.returncode, platform):
+        raise ImportFailed("crash", f"{label}'s command line crashed (exit code {r.returncode:#x}) while making a project "
+                           "from the model.", said.strip()[-400:])
+    kind, msg, words = failure_reason(said)
+    if kind:
+        raise ImportFailed(kind, f"{label} could not make a project from the model: {msg}" + (f"\nThe slicer said: {words}" if words else ""), words)
+    if r.returncode == 0:
+        # Exit 0 and no file: an open copy of the slicer can take the request over.
+        raise ImportFailed("error", f"{label} finished without writing a project. If it is open, close it and try again.", words)
+    raise ImportFailed("error", f"{label} could not make a project from the model (exit code {r.returncode})."
+                       + (f"\nThe slicer said: {words}" if words else ""), words)
