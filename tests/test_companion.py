@@ -193,13 +193,27 @@ def test_detect_on_windows():
     assert [x["flavor"] for x in found] == ["snapmaker", "orca"]
 
 
-def test_detect_on_mac_and_linux(tmp_path):
-    found = slicers.detect(env={}, platform="darwin", exists=lambda p: p == "/Applications/BambuStudio.app", home=str(tmp_path))
-    assert found == [{"flavor": "bambu", "label": "Bambu Studio", "path": "/Applications/BambuStudio.app"}]
-    found = slicers.detect(env={}, platform="linux", exists=lambda p: p.endswith("io.github.softfever.OrcaSlicer"),
+def test_detect_on_mac_and_linux():
+    found = slicers.detect(env={}, platform="darwin", exists=lambda p: p in ("/Applications/BambuStudio.app", "/Users/d/Applications/OrcaSlicer.app"),
+                           home="/Users/d")
+    assert found == [{"flavor": "bambu", "label": "Bambu Studio", "path": "/Applications/BambuStudio.app"},
+                     {"flavor": "orca", "label": "OrcaSlicer", "path": "/Users/d/Applications/OrcaSlicer.app"}]
+    globs = []
+    found = slicers.detect(env={}, platform="linux", exists=lambda p: p == "/home/d/.local/share/flatpak/app/io.github.softfever.OrcaSlicer",
                            which=lambda n: "/usr/bin/snapmaker-orca" if n == "snapmaker-orca" else None,
-                           globber=lambda pat: [], home=str(tmp_path))
+                           globber=lambda pat: globs.append(pat) or [], home="/home/d")
     assert [x["path"] for x in found] == ["/usr/bin/snapmaker-orca", "flatpak:io.github.softfever.OrcaSlicer"]
+    assert "/home/d/Downloads/OrcaSlicer*.AppImage" in globs
+
+
+def test_paths_do_not_depend_on_the_computer_running_them(monkeypatch):
+    """The answers for each OS are the same when this runs on Windows (os.path = ntpath)."""
+    import ntpath
+    monkeypatch.setattr(os, "path", ntpath)
+    test_config_paths_per_os()
+    test_detect_on_mac_and_linux()
+    test_detect_on_windows()
+    assert slicers.import_command("/Applications/OrcaSlicer.app", "m.stl", "o.3mf", {}, "darwin")[0] == "/Applications/OrcaSlicer.app/Contents/MacOS/OrcaSlicer"
 
 
 def test_choose_prefers_the_manual_path_then_the_projects_flavor():
@@ -227,7 +241,7 @@ def test_import_model_reports_a_silent_failure(tmp_path):
         project(argv[argv.index("--export-3mf") + 1])
         return subprocess.CompletedProcess(argv, 0, "", "")
     assert slicers.import_model("orca-slicer", "m.stl", out, {"machine": "m.json"}, run=ok) == out
-    with pytest.raises(RuntimeError, match="did not write a project"):
+    with pytest.raises(slicers.ImportFailed, match="finished without writing a project"):
         slicers.import_model("orca-slicer", "m.stl", out, {}, run=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "busy", ""))
 
 
@@ -314,7 +328,10 @@ def test_errors_are_readable(env, tmp_path):
 
 # ---- settings file ------------------------------------------------------------------------------
 def test_config_paths_per_os():
-    assert config.config_dir({"APPDATA": "C:\\Users\\D\\AppData\\Roaming"}, "win32", "C:\\Users\\D").endswith("Aviator")
+    assert config.config_dir({"APPDATA": "C:\\Users\\D\\AppData\\Roaming"}, "win32", "C:\\Users\\D") == "C:\\Users\\D\\AppData\\Roaming\\Aviator"
+    assert config.config_dir({}, "win32", "C:\\Users\\D") == "C:\\Users\\D\\AppData\\Roaming\\Aviator"
+    assert config.config_path({}, "win32", "C:\\Users\\D") == "C:\\Users\\D\\AppData\\Roaming\\Aviator\\companion.json"
+    assert config.config_path({}, "linux", "/home/d") == "/home/d/.config/aviator/companion.json"
     assert config.config_dir({}, "darwin", "/Users/d") == "/Users/d/Library/Application Support/Aviator"
     assert config.config_dir({}, "linux", "/home/d") == "/home/d/.config/aviator"
     assert config.config_path({"AVIATOR_COMPANION_CONFIG": "/x.json"}) == "/x.json"
@@ -425,3 +442,178 @@ def test_window_builds_and_shows_a_sheet(env):
         root.update()
     finally:
         root.destroy()
+
+
+# ---- the slicer's command line: crashes, logs, versions, fallback --------------------------------
+from test_presets import slicer, U1  # noqa: E402,F401  (fixture: a Snapmaker Orca data folder)
+
+
+@pytest.mark.parametrize("code,plat,want", [
+    (-11, "linux", True), (139, "linux", True), (-6, "darwin", True), (1, "linux", False), (0, "linux", False),
+    (0xC0000005, "win32", True), (-1073741819, "win32", True), (0xC0000409, "win32", True), (1, "win32", False), (255, "win32", False)])
+def test_crash_is_told_apart_from_an_error(code, plat, want):
+    assert slicers.is_crash(code, plat) is want
+
+
+def fake_cli(code, log="", stdout="", stderr="", write=False, seen=None):
+    def run(argv, **kw):
+        cwd = kw["cwd"]
+        if seen is not None:
+            seen.append({"argv": argv, "cwd": cwd})
+        if log:
+            with open(os.path.join(cwd, "00000.log"), "w") as f:
+                f.write(log)
+        if write:
+            project(argv[argv.index("--export-3mf") + 1])
+        return subprocess.CompletedProcess(argv, code, stdout, stderr)
+    return run
+
+
+def test_the_slicer_runs_in_a_temporary_folder_and_its_log_reason_is_shown(tmp_path, monkeypatch):
+    mine = tmp_path / "my folder"
+    mine.mkdir()
+    monkeypatch.chdir(mine)
+    seen = []
+    log = "run: process not compatible with printer.\nSlic3r::CLI::run found error, exit\n"
+    with pytest.raises(slicers.ImportFailed) as e:
+        slicers.import_model("C:\\OrcaSlicer\\orca-slicer.exe", "m.stl", str(tmp_path / "o.3mf"), {}, run=fake_cli(1, log, seen=seen))
+    assert e.value.kind == "error"
+    assert "orca-slicer.exe could not make a project" in str(e.value)
+    assert "not made for this printer" in str(e.value) and "process not compatible with printer" in str(e.value)
+    assert "found error, exit" not in str(e.value) and "close" not in str(e.value).lower()
+    assert seen[0]["cwd"] != str(mine) and not os.path.exists(seen[0]["cwd"])   # its own folder, removed after
+    assert os.listdir(mine) == []                                                 # no 00000.log left with the user
+
+
+def test_unrecognized_failures_show_the_slicers_last_words(tmp_path):
+    with pytest.raises(slicers.ImportFailed, match="exit code 3.*\nThe slicer said: something odd"):
+        slicers.import_model("orca-slicer", "m.stl", str(tmp_path / "o.3mf"), {}, run=fake_cli(3, "something odd\nSlic3r::CLI::run found error, exit"))
+
+
+def test_a_file_from_a_newer_slicer_is_explained(tmp_path):
+    log = "Version Check: File Version 2.7.1.62 not supported by current cli version 2.4.2\n"
+    with pytest.raises(slicers.ImportFailed) as e:
+        slicers.import_model("orca-slicer", "m.3mf", str(tmp_path / "o.3mf"), {}, run=fake_cli(1, log))
+    assert e.value.kind == "version"
+    assert "newer slicer (file version 2.7.1.62)" in str(e.value) and "(2.4.2)" in str(e.value) and "Update the slicer" in str(e.value)
+    kind, msg, _ = slicers.failure_reason(log)
+    assert kind == "version"
+
+
+def test_a_crash_never_says_close_the_slicer(tmp_path):
+    out = str(tmp_path / "o.3mf")
+    with pytest.raises(slicers.ImportFailed) as e:
+        slicers.import_model("snapmaker-orca", "m.stl", out, {}, run=fake_cli(-11, write=True), platform="linux")
+    assert e.value.kind == "crash" and "crashed" in str(e.value) and "close" not in str(e.value).lower()
+    assert not os.path.exists(out)                      # a half-written project is removed
+    with pytest.raises(slicers.ImportFailed) as e:
+        slicers.import_model("snapmaker-orca.exe", "m.stl", out, {}, run=fake_cli(0xC0000005), platform="win32")
+    assert e.value.kind == "crash" and "0xc0000005" in str(e.value)
+
+
+def _stl(tmp_path):
+    p = tmp_path / "part.stl"
+    p.write_text("solid part\nendsolid part\n")
+    return str(p)
+
+
+def _snap(slicer):
+    """The fixture's Snapmaker Orca program: its shipped profiles sit in resources/profiles beside it."""
+    return os.path.join(os.path.dirname(os.path.dirname(slicer.res)), "snapmaker-orca")
+
+
+def _stl_config(env, slicer):
+    c = config.load(env.cfg)
+    c["slicer"] = {"path": _snap(slicer), "flavor": "snapmaker"}
+    c["presets"] = {"machine": slicer.machine, "process": "My fine", "filaments": ["My PLA"]}
+    return c
+
+
+def test_stl_import_hands_over_complete_presets(env, slicer, monkeypatch, tmp_path):
+    seen = []
+
+    def fake_import(exe, model, out, files, **kw):
+        seen.append({k: (json.load(open(v)) if isinstance(v, str) else [json.load(open(x)) for x in v]) for k, v in files.items() if v})
+        project(out)
+        return out
+    monkeypatch.setattr(slicers, "import_model", fake_import)
+    f = engine.analyze(_stl(tmp_path), _stl_config(env, slicer), cfg_path=env.cfg)
+    m, p, fil = seen[0]["machine"], seen[0]["process"], seen[0]["filaments"][0]
+    assert m["type"] == "machine" and m["inherits"] == U1 and m["printable_height"] == "265" and m["gcode_flavor"] == "klipper"
+    assert p["type"] == "process" and p["compatible_printers"] == [U1] and p["layer_height"] == "0.12"
+    assert fil["type"] == "filament" and fil["nozzle_temperature"] == ["215"]
+    assert f["flavor"] == "snapmaker" and f["name"] == "part"
+
+
+def _crash_then(other_ps, env, slicer, monkeypatch, tmp_path):
+    calls = []
+
+    def fake_import(exe, model, out, files, **kw):
+        calls.append(exe)
+        if exe == _snap(slicer):
+            raise slicers.ImportFailed("crash", "snapmaker-orca's command line crashed (exit code -0xb) while making a project from the model.")
+        flat = {k: (json.load(open(v)) if isinstance(v, str) else [json.load(open(x)) for x in v]) for k, v in files.items() if v}
+        project(out, ps=other_ps(flat))
+        return out
+    monkeypatch.setattr(slicers, "import_model", fake_import)
+    monkeypatch.setattr(slicers, "detect", lambda *a, **k: [{"flavor": "snapmaker", "label": "Snapmaker Orca", "path": _snap(slicer)},
+                                                            {"flavor": "orca", "label": "OrcaSlicer", "path": "/opt/orca-slicer"}])
+    return calls
+
+
+def _everything(flat):
+    ps = {}
+    for part in [flat["machine"], flat["process"]] + flat["filaments"]:
+        for k, v in part.items():
+            ps.setdefault(k, v)
+    ps.update({"printer_settings_id": "My U1", "filament_settings_id": ["My PLA"], "filament_type": ["PLA"]})
+    return ps
+
+
+def test_crash_falls_back_to_another_slicer_only_when_nothing_is_lost(env, slicer, monkeypatch, tmp_path):
+    calls = _crash_then(_everything, env, slicer, monkeypatch, tmp_path)
+    f = engine.analyze(_stl(tmp_path), _stl_config(env, slicer), cfg_path=env.cfg)
+    assert calls == [_snap(slicer), "/opt/orca-slicer"]
+    assert "crashed, so OrcaSlicer made the project" in f["made"]["note"]
+    assert f["flavor"] == "snapmaker" and f["origin"]["flavor"] == "snapmaker"   # still opens in Snapmaker Orca
+    assert "OrcaSlicer made the project" in "\n".join(cli.sheet_lines(f))
+
+
+def test_crash_with_a_lossy_fallback_says_save_a_project(env, slicer, monkeypatch, tmp_path):
+    def drops(flat):
+        ps = _everything(flat)
+        del ps["gcode_flavor"]
+        return ps
+    _crash_then(drops, env, slicer, monkeypatch, tmp_path)
+    with pytest.raises(engine.FlightError) as e:
+        engine.analyze(_stl(tmp_path), _stl_config(env, slicer), cfg_path=env.cfg)
+    msg = str(e.value)
+    assert "crashed" in msg and "fault in the slicer" in msg and "would have dropped 1 of your settings" in msg
+    assert "save it as a project" in msg and "Snapmaker Orca" in msg and "close" not in msg.lower()
+    assert not [n for n in os.listdir(config.work_dir(env.cfg)) if n.endswith(".3mf")]   # the lossy project is not kept
+
+
+def test_crash_with_no_other_slicer_says_save_a_project(env, slicer, monkeypatch, tmp_path):
+    _crash_then(_everything, env, slicer, monkeypatch, tmp_path)
+    monkeypatch.setattr(slicers, "detect", lambda *a, **k: [{"flavor": "snapmaker", "label": "Snapmaker Orca", "path": _snap(slicer)}])
+    with pytest.raises(engine.FlightError, match="Open part.stl in Snapmaker Orca, save it as a project"):
+        engine.analyze(_stl(tmp_path), _stl_config(env, slicer), cfg_path=env.cfg)
+
+
+def test_a_normal_refusal_is_not_retried_elsewhere(env, slicer, monkeypatch, tmp_path):
+    calls = _crash_then(_everything, env, slicer, monkeypatch, tmp_path)
+
+    def refuse(exe, model, out, files, **kw):
+        calls.append(exe)
+        raise slicers.ImportFailed("error", "snapmaker-orca could not make a project from the model: The slicer could not read the model file.")
+    monkeypatch.setattr(slicers, "import_model", refuse)
+    with pytest.raises(engine.FlightError, match="could not read the model file"):
+        engine.analyze(_stl(tmp_path), _stl_config(env, slicer), cfg_path=env.cfg)
+    assert calls == [_snap(slicer)]
+
+
+def test_preset_problems_reach_the_user_readably(env, slicer, tmp_path):
+    c = _stl_config(env, slicer)
+    c["presets"]["process"] = "No such process"
+    with pytest.raises(engine.FlightError, match="No process preset named 'No such process'"):
+        engine.analyze(_stl(tmp_path), c, cfg_path=env.cfg)

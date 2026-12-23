@@ -6,7 +6,7 @@
 # name = "Aviator"
 # description = "Press Flight to measure the plate, ask Claude, Gemini or OpenAI which settings it needs, apply the ones you tick, and keep an optimized copy in your library."
 # author = "Conduit Lab"
-# version = "0.6.0"
+# version = "0.6.1"
 # ///
 """Aviator - an OrcaSlicer 2.5 plugin.
 
@@ -71,7 +71,7 @@ try:
 except ImportError:  # imported by the offline tests
     orca = None
 
-PLUGIN_VERSION = "0.6.0"
+PLUGIN_VERSION = "0.6.1"
 PROMPT_VERSION = "aviator 0.3"  # 0.3: printer and filament context from the active presets
 
 API_DEFAULT = "https://api.anthropic.com"
