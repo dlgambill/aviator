@@ -158,12 +158,15 @@ def test_prompt_demands_speed_review():
 
 
 def test_resolve_target_printer():
-    names = ["Bambu Lab P2S 0.4 nozzle", "Snapmaker U1 (0.2 nozzle)", "Snapmaker U1 (0.4 nozzle)"]
-    assert A.resolve_target(None, names) == "Snapmaker U1 (0.4 nozzle)"   # not set yet: the U1 0.4
-    assert A.resolve_target("", names) == ""                              # cleared: keep the project's printer
-    assert A.resolve_target("Snapmaker U1 (0.2 nozzle)", names) == "Snapmaker U1 (0.2 nozzle)"
+    names = ["Generic Bed Slinger 0.4 nozzle", "Generic Tool Changer 0.2 nozzle", "Generic Tool Changer 0.4 nozzle"]
+    assert A.resolve_target(None, names) == ""                            # not set: keep the project's printer
+    assert A.resolve_target("", names) == ""                              # cleared: same
+    assert A.resolve_target("Generic Tool Changer 0.2 nozzle", names) == "Generic Tool Changer 0.2 nozzle"
     assert A.resolve_target("Gone printer", names) == ""
-    assert A.resolve_target(None, ["Bambu Lab P2S 0.4 nozzle"]) == ""
+    # A 0.3 config that never saved a target keeps 0.3's default (its one printer-specific rule).
+    assert A.legacy_target({"api_key": "k"}) and not A.legacy_target({}) and not A.legacy_target({"api_key": "k", "targetPrinter": ""})
+    assert A.resolve_target(None, names + ["Snapmaker U1 (0.4 nozzle)"], legacy=True) == "Snapmaker U1 (0.4 nozzle)"
+    assert A.resolve_target(None, names, legacy=True) == ""
 
 
 def test_brim_gap_matching_shop_is_quiet():
@@ -172,18 +175,18 @@ def test_brim_gap_matching_shop_is_quiet():
 
 
 def _fake_template(tmp_path):
-    """A U1 'template' made from the dumpling copy: U1 printer, four U1 PLA slots, teal colors."""
+    """A tool changer 'template' made from the dumpling copy: four heads, four PLA slots, green colors."""
     import zipfile as Z
     src = os.path.join(DATA, "dumpling.3mf")
-    tpl = tmp_path / "printer-template-snapmaker-u1-0-4-nozzle-.3mf"
+    tpl = tmp_path / A.template_name("Generic Tool Changer (0.4 nozzle)")
     with Z.ZipFile(src) as zin, Z.ZipFile(tpl, "w", Z.ZIP_DEFLATED) as zout:
         for i in zin.infolist():
             data = zin.read(i)
             if i.filename == "Metadata/project_settings.config":
                 ps = json.loads(data)
-                ps.update(printer_model="Snapmaker U1", printer_settings_id="Snapmaker U1 (0.4 nozzle)",
-                          print_settings_id="0.20 Standard @Snapmaker U1 (0.4 nozzle)",
-                          nozzle_diameter=["0.4"] * 4, filament_settings_id=["Generic PLA @U1"] * 4,
+                ps.update(printer_model="Generic Tool Changer", printer_settings_id="Generic Tool Changer (0.4 nozzle)",
+                          print_settings_id="0.20 Standard @Generic Tool Changer (0.4 nozzle)",
+                          nozzle_diameter=["0.4"] * 4, filament_settings_id=["Generic PLA @TC"] * 4,
                           filament_type=["PLA"] * 4, filament_colour=["#00AE42"] * 4,
                           outer_wall_speed="150", wall_loops="2", enable_prime_tower="1", prime_tower_width="40")
                 data = json.dumps(ps).encode()
@@ -196,17 +199,17 @@ def test_convert_keeps_colors(tmp_path):
     if not os.path.exists(src):
         return
     tpl = _fake_template(tmp_path)
-    out = str(tmp_path / A.converted_name("Snapmaker U1"))
-    assert out.endswith("Converted to U1.3mf")
-    names = ["0.20mm Standard @Snapmaker U1 (0.4 nozzle)", "0.16mm Optimal @Snapmaker U1 (0.4 nozzle)"]
+    out = str(tmp_path / A.converted_name("Generic Tool Changer"))
+    assert out.endswith("Converted to Generic Tool Changer.3mf")
+    names = ["0.20mm Standard @Generic Tool Changer (0.4 nozzle)", "0.16mm Optimal @Generic Tool Changer (0.4 nozzle)"]
     rep = A.convert_project(src, tpl, out, names)
-    assert rep["printer"] == {"from": "Bambu Lab P2S", "to": "Snapmaker U1"} and not rep["already"]
-    assert rep["process"] == {"id": "0.20mm Standard @Snapmaker U1 (0.4 nozzle)", "how": "mm inserted"}
+    assert rep["printer"]["to"] == "Generic Tool Changer" and rep["printer"]["from"] != "Generic Tool Changer" and not rep["already"]
+    assert rep["process"] == {"id": "0.20mm Standard @Generic Tool Changer (0.4 nozzle)", "how": "mm inserted"}
     import zipfile as Z
     with Z.ZipFile(src) as a, Z.ZipFile(out) as b:
         sp = json.loads(a.read("Metadata/project_settings.config"))
         op = json.loads(b.read("Metadata/project_settings.config"))
-        assert op["printer_model"] == "Snapmaker U1" and op["filament_settings_id"] == ["Generic PLA @U1"] * 4
+        assert op["printer_model"] == "Generic Tool Changer" and op["filament_settings_id"] == ["Generic PLA @TC"] * 4
         assert op["filament_colour"] == [c for c in sp["filament_colour"]][:4]            # the designer's colors
         assert op["filament_colour"] != ["#00AE42"] * 4
         assert op["outer_wall_speed"] == "150"                                             # tuning stays the template's
@@ -217,18 +220,19 @@ def test_convert_keeps_colors(tmp_path):
             if n.startswith("3D/"):
                 assert a.read(n) == b.read(n)
         si = b.read("Metadata/slice_info.config").decode() if "Metadata/slice_info.config" in b.namelist() else ""
-        assert "Bambu Lab P2S" not in si or 'printer_model_id" value="Snapmaker U1' in si
-    g = A.gather(out, 0, "dumpling (U1)")
-    assert g["facts"]["ok"] and g["ps"]["printer_model"] == "Snapmaker U1"
+        assert rep["printer"]["from"] not in si or 'printer_model_id" value="Generic Tool Changer' in si
+    g = A.gather(out, 0, "dumpling (tool changer)")
+    assert g["facts"]["ok"] and g["ps"]["printer_model"] == "Generic Tool Changer"
+    assert g["machine"]["heads"] == 4 and g["machine"]["mode"] == "multi-head"
     assert A.convert_project(out, tpl, str(tmp_path / "again.3mf"))["already"]
 
 
 def test_resolve_process_and_names():
     assert A.resolve_process("0.20mm X", ["0.20mm X"], "")["how"] == "exact"
-    assert A.resolve_process("Odd", ["0.20mm Standard @Snapmaker U1 (0.4 nozzle)"], "Snapmaker U1 (0.4 nozzle)")["id"].startswith("0.20mm Standard")
-    assert A.template_name("Snapmaker U1 (0.4 nozzle)") == "printer-template-snapmaker-u1-0-4-nozzle.3mf"
-    assert not any(w in A.template_name("Snapmaker U1 (0.4 nozzle)") for w in ("conf", "cert", "secret"))
-    assert A.converted_name("Bambu Lab X1") == "Converted to Bambu Lab X1.3mf"
+    assert A.resolve_process("Odd", ["0.20mm Standard @Generic CoreXY (0.6 nozzle)"], "Generic CoreXY (0.6 nozzle)")["id"].startswith("0.20mm Standard")
+    assert A.template_name("Generic CoreXY (0.6 nozzle)") == "printer-template-generic-corexy-0-6-nozzle.3mf"
+    assert not any(w in A.template_name("Generic CoreXY (0.6 nozzle)") for w in ("conf", "cert", "secret"))
+    assert A.converted_name("Generic Bed Slinger") == "Converted to Generic Bed Slinger.3mf"
 
 
 def _seven_color_source(tmp_path):
