@@ -618,6 +618,18 @@ TUNE = {
     "fan_min_speed": _num(0, 100, True, True),
     "fan_max_speed": _num(0, 100, True, True),
     "slow_down_layer_time": _num(0, 60, True, True),
+    # Ported from the Hub (2.47.12-2.52.7). The temperature a parked tool head holds
+    # while another prints (0 = cool by standby_temperature_delta instead).
+    "idle_temperature": _num(0, 300, True, True),
+    # How finely curves are cut into moves; a smooth, dense model at Orca's 0.012 mm
+    # can overload a printer's host computer (two of the Hub's printers shut down on one).
+    "resolution": _num(0.005, 0.1),
+    "enable_arc_fitting": _bool(),
+    # Supports that come off clean.
+    "support_interface_spacing": _num(0, 5),
+    "tree_support_branch_distance_organic": _num(0.5, 10),
+    "support_top_z_distance": _num(0, 1),
+    "support_material_interface_fan_speed": _num(-1, 100, True, True),
 }
 ON = re.compile(r"^(1|true|yes|on|enabled?|everywhere)$", re.I)
 OFF = re.compile(r"^(0|false|no|off|disabled?|none)$", re.I)
@@ -683,47 +695,209 @@ def normalize(key, raw):
     return {"value": _fmt_num(n)}
 
 
-# The shop's defaults (Danny's, same as the Hub's). Every one is a setting in the
-# panel; a blank field turns that rule off.
-HOUSE = {"infill": "12%", "infillPct": 12, "pattern": "gyroid", "minLayer": 0.16, "primeVolume": None, "ribLength": None, "towerBrim": None, "brimGap": 0.2}
+# -----------------------------------------------------------------------------
+# Rules versus preferences
+#
+# RULES are fixed and apply to everyone: only TUNE keys can be applied, every value
+# must pass normalize() (type, range, one value), a key suggested twice is refused,
+# a per-filament value is only written when every slot holds the same material
+# (unless the preference itself is one value for every head), supports the designer
+# painted are never switched off, and a flexi / articulated model's supports are
+# never changed by the AI.
+#
+# PREFERENCES are the user's own house rules, edited in Settings. Each one is off
+# when blank. They are enforced here in code after the AI answers, not just stated
+# in the prompt: on 2026-10-25 the Hub's AI turned supports on for two flexi models
+# whose designers print them without any, though the prompt said not to.
+# -----------------------------------------------------------------------------
+PREF_KEYS = ("infill", "pattern", "minLayer", "primeVolume", "ribLength", "towerBrim", "brimGap", "primeTower", "idleTemp", "supports")
 PATTERNS = TUNE["sparse_infill_pattern"]["vals"]
 FLEXI_RE = re.compile(r"\b(flexi|flexy|articulated|articulating)\b", re.I)
-SUPPORT_KEYS = {"enable_support", "support_type", "support_threshold_angle", "support_on_build_plate_only"}
-INFILL_KEYS = {"sparse_infill_density", "sparse_infill_pattern"}
+SUPPORT_KEYS = {"enable_support", "support_type", "support_threshold_angle", "support_on_build_plate_only",
+                "support_interface_spacing", "tree_support_branch_distance_organic", "support_top_z_distance"}
 PRIME_KEYS = {"prime_volume": ("primeVolume", "Prime volume (house)"),
               "wipe_tower_extra_rib_length": ("ribLength", "Prime tower rib length (house)"),
               "prime_tower_brim_width": ("towerBrim", "Prime tower brim (house)")}
 
+# Settings a user can fix for every file ("force"). Only TUNE keys that are safe on any
+# file. Left out on purpose (as in the Hub): temperatures, fans and slow-down time
+# (they follow the material), enable_prime_tower (its own preference), and the keys
+# with their own preference (infill, pattern, prime tower size, brim gap).
+HOUSE_FORCE = [
+    {"key": "layer_height", "group": "Quality", "label": "Layer height", "unit": "mm"},
+    {"key": "initial_layer_print_height", "group": "Quality", "label": "First layer height", "unit": "mm"},
+    {"key": "seam_position", "group": "Quality", "label": "Seam position"},
+    {"key": "ironing_type", "group": "Quality", "label": "Ironing"},
+    {"key": "resolution", "group": "Quality", "label": "Resolution", "unit": "mm"},
+    {"key": "enable_arc_fitting", "group": "Quality", "label": "Arc fitting"},
+    {"key": "only_one_wall_top", "group": "Quality", "label": "One wall on top surfaces"},
+    {"key": "wall_loops", "group": "Walls & infill", "label": "Walls", "unit": "loops"},
+    {"key": "top_shell_layers", "group": "Walls & infill", "label": "Top layers", "unit": "layers"},
+    {"key": "bottom_shell_layers", "group": "Walls & infill", "label": "Bottom layers", "unit": "layers"},
+    {"key": "detect_thin_wall", "group": "Walls & infill", "label": "Detect thin walls"},
+    {"key": "enable_support", "group": "Supports", "label": "Supports"},
+    {"key": "support_type", "group": "Supports", "label": "Support type"},
+    {"key": "support_threshold_angle", "group": "Supports", "label": "Support angle", "unit": "deg"},
+    {"key": "support_on_build_plate_only", "group": "Supports", "label": "Supports from the bed only"},
+    {"key": "support_material_interface_fan_speed", "group": "Supports", "label": "Support interface fan", "unit": "%", "allSlots": True},
+    {"key": "tree_support_branch_distance_organic", "group": "Supports", "label": "Tree branch spacing", "unit": "mm"},
+    {"key": "support_top_z_distance", "group": "Supports", "label": "Support top gap", "unit": "mm"},
+    {"key": "support_interface_spacing", "group": "Supports", "label": "Interface spacing", "unit": "mm"},
+    {"key": "brim_type", "group": "Brim & adhesion", "label": "Brim type"},
+    {"key": "brim_width", "group": "Brim & adhesion", "label": "Brim width", "unit": "mm"},
+    {"key": "skirt_loops", "group": "Brim & adhesion", "label": "Skirt loops", "unit": "loops"},
+    {"key": "elefant_foot_compensation", "group": "Brim & adhesion", "label": "Elephant foot compensation", "unit": "mm"},
+    {"key": "outer_wall_speed", "group": "Speed", "label": "Outer wall speed", "unit": "mm/s"},
+    {"key": "inner_wall_speed", "group": "Speed", "label": "Inner wall speed", "unit": "mm/s"},
+    {"key": "sparse_infill_speed", "group": "Speed", "label": "Infill speed", "unit": "mm/s"},
+    {"key": "initial_layer_speed", "group": "Speed", "label": "First layer speed", "unit": "mm/s"},
+]
+FORCE_BY_KEY = {r["key"]: r for r in HOUSE_FORCE}
 
-def house_conf(h: dict | None) -> dict:
-    """Saved house settings -> rules. Absent keys use HOUSE; an explicit None or "" turns a rule off."""
+# Preference sets, in the form Settings saves them (strings; blank = off).
+PREFS_OFF = {**{k: "" for k in PREF_KEYS}, "force": {}}
+# What AI Settings Advisor 0.3 did when nothing was saved. Used only for a config that
+# was saved by 0.3 without house rules, so an existing install keeps its behavior.
+PREFS_LEGACY = {**PREFS_OFF, "infill": "12", "pattern": "gyroid", "minLayer": "0.16", "brimGap": "0.2"}
+PRESETS = {
+    "off": {"label": "None - the AI decides, inside the safety rules", "house": PREFS_OFF, "flexi": []},
+    "advisor03": {"label": "AI Settings Advisor 0.3 defaults", "house": PREFS_LEGACY, "flexi": []},
+    # Danny's U1 Print Hub house rules (config.json models.house on his PC, read 2026-12-23).
+    "farm": {"label": "Print farm (U1 Print Hub house rules)",
+             "house": {**PREFS_OFF, "infill": "12", "pattern": "gyroid", "minLayer": "0.16", "primeTower": "1",
+                       "primeVolume": "20", "ribLength": "4", "towerBrim": "3", "brimGap": "0.2", "idleTemp": "220",
+                       "supports": "ai",
+                       "force": {"seam_position": "back", "support_type": "tree(auto)", "support_on_build_plate_only": "1",
+                                 "brim_type": "no_brim", "detect_thin_wall": "1", "support_top_z_distance": "0.25"}},
+             "flexi": ["IXPatch", "3DGOB", "Flexi Factory", "Flexi Toys Lab", "FlexiSTL"]},
+}
+
+
+def prefs_base(c: dict | None) -> dict:
+    """Which preference set fills in what a saved config leaves out. A config saved with
+    house rules is complete (a preference added since then is off); one saved by 0.3
+    before it had house rules gets 0.3's defaults; a new install starts with none."""
+    c = c if isinstance(c, dict) else {}
+    if isinstance(c.get("house"), dict):
+        return PREFS_OFF
+    if any(k in c for k in ("api_key", "model", "targetPrinter", "flexiDesigners")):
+        return PREFS_LEGACY
+    return PREFS_OFF
+
+
+def house_conf(h: dict | None = None, base: dict | None = None) -> dict:
+    """Saved preferences -> the rules the code enforces. A key absent from h comes from
+    base (default: 0.3's defaults); blank turns that preference off; a value that fails
+    its check falls back to base."""
+    base = PREFS_LEGACY if base is None else base
     h = h if isinstance(h, dict) else {}
 
-    def num_or_off(key, dflt, lo, hi):
-        if key not in h:
-            return dflt
-        v = h[key]
-        if v is None or str(v).strip() == "":
-            return None
-        try:
-            n = float(str(v).rstrip("%"))
-        except ValueError:
-            return dflt
-        return n if lo <= n <= hi else dflt
+    def pick(key):
+        return h[key] if key in h else base.get(key)
 
-    infill = num_or_off("infill", HOUSE["infillPct"], 0, 100)
-    pat = str(h.get("pattern") or "").strip().lower()
-    out = {
+    def num_or_off(key, lo, hi):
+        for v in (pick(key), base.get(key)):
+            if v is None or str(v).strip() == "":
+                return None
+            try:
+                n = float(str(v).strip().rstrip("%"))
+            except ValueError:
+                continue
+            if lo <= n <= hi:
+                return n
+        return None
+
+    def norm_or_off(key, tune_key):
+        for v in (pick(key), base.get(key)):
+            if v is None or str(v).strip() == "":
+                return None
+            n = normalize(tune_key, v)
+            if "value" in n:
+                return n["value"]
+        return None
+
+    infill = num_or_off("infill", 0, 100)
+    pat = None
+    for v in (pick("pattern"), base.get("pattern")):
+        v = str(v or "").strip().lower()
+        if not v or v in PATTERNS:
+            pat = v or None
+            break
+    idle = norm_or_off("idleTemp", "idle_temperature")
+    fh = pick("force")
+    fh = fh if isinstance(fh, dict) else {}
+    force = {}
+    for r in HOUSE_FORCE:
+        v = fh.get(r["key"])
+        if v is None or str(v).strip() == "":
+            continue
+        n = normalize(r["key"], v)
+        if "value" in n:
+            force[r["key"]] = n["value"]
+    return {
         "infillPct": infill,
         "infill": None if infill is None else _fmt_num(infill) + "%",
-        "pattern": pat if pat in PATTERNS else HOUSE["pattern"],
-        "minLayer": num_or_off("minLayer", HOUSE["minLayer"], 0.04, 0.32),
+        "pattern": pat,
+        "minLayer": num_or_off("minLayer", 0.04, 0.32),
+        "primeVolume": num_or_off("primeVolume", 1, 150),
+        "ribLength": num_or_off("ribLength", 0, 50),
+        "towerBrim": num_or_off("towerBrim", 0, 20),
+        # A brim, when there is one, is outer only with this gap.
+        "brimGap": num_or_off("brimGap", 0, 2),
+        "primeTower": norm_or_off("primeTower", "enable_prime_tower"),
+        "idleTemp": None if idle is None else int(idle),
+        "supports": "ai" if str(pick("supports") or "").strip() == "ai" else None,
+        "force": force,
     }
-    for k, lo, hi in (("primeVolume", 1, 150), ("ribLength", 0, 50), ("towerBrim", 0, 20)):
-        out[k] = num_or_off(k, None, lo, hi)
-    # A brim, when there is one, is outer only with this gap (Danny, 2026-11-09).
-    out["brimGap"] = num_or_off("brimGap", HOUSE["brimGap"], 0, 2)
-    return out
+
+
+def rules_for_config(c: dict | None) -> dict:
+    c = c if isinstance(c, dict) else {}
+    return house_conf(c.get("house"), prefs_base(c))
+
+
+def house_conflict(R) -> str | None:
+    """Preferences no file can follow at once: the reason, or None."""
+    F = (R or {}).get("force") or {}
+    if F.get("layer_height") is not None and R.get("minLayer") is not None and float(F["layer_height"]) < R["minLayer"]:
+        return f"The layer height setting ({F['layer_height']} mm) is under the minimum layer height ({_fmt_num(R['minLayer'])} mm)."
+    if F.get("brim_type") is not None and R.get("brimGap") is not None and F["brim_type"] not in ("outer_only", "no_brim"):
+        return "With a brim gap set, a brim is always outer only, so the fixed brim type can only be outer_only or no_brim."
+    if F.get("enable_support") is not None and R.get("supports") == "ai":
+        return "Supports follow the AI and Supports is also fixed on or off - clear one of them."
+    return None
+
+
+def house_view(c: dict | None) -> dict:
+    """What the Settings page needs to show the preferences."""
+    c = c if isinstance(c, dict) else {}
+    base = prefs_base(c)
+    saved = c.get("house") if isinstance(c.get("house"), dict) else {}
+    house = {k: str(saved.get(k, base.get(k)) or "") for k in PREF_KEYS}
+    force = saved.get("force", base.get("force"))
+    house["force"] = {k: str(v) for k, v in (force if isinstance(force, dict) else {}).items() if k in FORCE_BY_KEY}
+    meta = [{**r, **{k: TUNE[r["key"]].get(k) for k in ("kind", "lo", "hi", "vals")}} for r in HOUSE_FORCE]
+    return {"house": house, "patterns": PATTERNS, "flexi": c.get("flexiDesigners") or [], "forceMeta": meta,
+            "presets": [{"id": k, "label": p["label"], "house": p["house"], "flexi": p["flexi"]} for k, p in PRESETS.items()]}
+
+
+def house_from_message(msg: dict) -> tuple:
+    """The Settings page's preferences -> (house, flexi designers, error or None)."""
+    h = msg.get("house") if isinstance(msg.get("house"), dict) else {}
+    house = {k: (str(h.get(k)).strip()[:40] if h.get(k) is not None else "") for k in PREF_KEYS}
+    fh = h.get("force") if isinstance(h.get("force"), dict) else {}
+    force = {}
+    for k, v in fh.items():
+        if k not in FORCE_BY_KEY or v is None or str(v).strip() == "":
+            continue
+        n = normalize(k, v)
+        if "error" in n:
+            return None, None, f"{FORCE_BY_KEY[k]['label']}: {n['error']}."
+        force[k] = n["value"]
+    house["force"] = force
+    flexi = [str(x).strip()[:80] for x in (msg.get("flexi") or []) if str(x).strip()][:100]
+    err = house_conflict(house_conf(house, PREFS_OFF))
+    return (None, None, err) if err else (house, flexi, None)
 
 
 def is_flexi(texts=(), designer="", designers=()):
@@ -747,40 +921,64 @@ def _num_of(row):
     return float(m.group(0)) if m else float("nan")
 
 
+def _note(notes, row, reason):
+    notes.append({"key": row.get("key"), "value": str(row.get("value") or ""), "reason": "house rule: " + reason})
+
+
+def _same(key, row, want):
+    n = normalize(key, _val_of(row))
+    return n.get("value") == want
+
+
 def house_rules(ps, settings, h):
     """ps: current settings; settings: the AI's rows; h: {rules, flexi, supportPaint, structural}.
-    Returns {settings (allowed to be written), notes [{key, value, reason}]}."""
+    Returns {settings (allowed to be written), notes [{key, value, reason}]}. Same order as the
+    Hub's houseRules: core, fixed settings, prime tower, tower size, brim, idle temperature,
+    supports follow the AI, flexi marked no supports."""
+    h = h or {}
     R = h.get("rules") or house_conf({})
+    res = _core_rules(ps, settings, R, h)
+    res = _force_rules(ps, R, h, res)
+    res = _tower_rules(R, res)
+    res = _prime_rules(ps, R, res)
+    res = brim_rules(ps, R, res)
+    res = _idle_rules(R, res)
+    res = _support_rules(ps, R, h, res)
+    return _flexi_off_rules(h, res)
+
+
+def _core_rules(ps, settings, R, h):
     flexi = bool(h.get("flexi") and h["flexi"].get("flexi"))
     structural = bool(h.get("structural") and h["structural"].get("is"))
     designer_supports = str((ps or {}).get("enable_support")) == "1"
     out, notes = [], []
-    note = lambda row, reason: notes.append({"key": row.get("key"), "value": str(row.get("value") or ""), "reason": "house rule: " + reason})
     density = pattern = None
+    infill_why = lambda: f"infill is {R['infill']}" + (f" {R['pattern']}" if R.get("pattern") else "") + " unless the part is structural"
     for row in settings or []:
         key = str(row.get("key") or "").strip()
         if key in SUPPORT_KEYS:
+            # RULE: the AI never changes a flexi's supports (they grow into the joint gaps and fuse them).
             if flexi:
-                note(row, f"flexi - supports stay as the designer set them ({h['flexi'].get('why') or 'flexi'})")
+                _note(notes, row, f"flexi - supports stay as the designer set them ({h['flexi'].get('why') or 'flexi'})")
                 continue
+            # RULE: supports the designer painted are never switched off.
             sp = h.get("supportPaint")
             if key == "enable_support" and designer_supports and not ON.match(_val_of(row).strip()) and (sp is None or sp > 0):
-                note(row, f"the designer painted supports on {sp} faces; they stay on" if sp else "supports stay on - the painted supports could not be counted")
+                _note(notes, row, f"the designer painted supports on {sp} faces; they stay on" if sp else "supports stay on - the painted supports could not be counted")
                 continue
         if key == "layer_height" and R.get("minLayer") is not None and _num_of(row) < R["minLayer"]:
-            note(row, f"layers never below {_fmt_num(R['minLayer'])} mm")
+            _note(notes, row, f"layers never below {_fmt_num(R['minLayer'])} mm")
             continue
-        if key in INFILL_KEYS and R.get("infillPct") is not None:
+        if key == "sparse_infill_density" and R.get("infillPct") is not None:
             if not structural:
                 # Saying nothing beats a "blocked" row when the AI already asked for the house value.
-                house_val = R["infill"] if key == "sparse_infill_density" else R["pattern"]
-                if _val_of(row).strip().lower().rstrip("%") != house_val.lower().rstrip("%"):
-                    note(row, f"infill is {R['infill']} {R['pattern']} unless the part is structural")
+                if not _same(key, row, R["infill"]):
+                    _note(notes, row, infill_why())
                 continue
-            if key == "sparse_infill_density":
-                density = row
-            else:
-                pattern = row
+            density = row
+            continue
+        if key == "sparse_infill_pattern" and R.get("pattern") is not None:
+            pattern = row
             continue
         out.append(row)
     if R.get("infillPct") is not None:
@@ -790,46 +988,112 @@ def house_rules(ps, settings, h):
             if n >= R["infillPct"]:
                 d = _fmt_num(n) + "%"
             else:
-                note(density, f"structural infill is never under the house {R['infill']}")
-        if structural and pattern and _val_of(pattern).lower() != R["pattern"]:
-            note(pattern, f"infill pattern is {R['pattern']}")
+                _note(notes, density, f"structural infill is never under the house {R['infill']}")
         out.append({"key": "sparse_infill_density", "label": "Infill (structural)" if structural else "Infill (house)", "value": d, "set": d,
                     "why": (h["structural"].get("why") or "structural part") if structural else "house default"})
+    if R.get("pattern") is not None:
+        if pattern and not _same("sparse_infill_pattern", pattern, R["pattern"]):
+            _note(notes, pattern, infill_why() if R.get("infillPct") is not None and not structural else f"infill pattern is {R['pattern']}")
         out.append({"key": "sparse_infill_pattern", "label": "Infill pattern (house)", "value": R["pattern"], "set": R["pattern"], "why": "house default"})
-    # Prime tower size, when the shop set one.
+    return {"settings": out, "notes": notes}
+
+
+def _force_rules(ps, R, h, res):
+    """Each fixed setting replaces the AI's row for that key. Never on a flexi's supports, never
+    turning painted supports off, never under the minimum layer (the save refuses that pair too)."""
+    F = R.get("force") or {}
+    keys = [k for k in F if k in FORCE_BY_KEY]
+    if not keys:
+        return res
+    flexi = bool(h.get("flexi") and h["flexi"].get("flexi"))
+    designer_supports = str((ps or {}).get("enable_support")) == "1"
+    sp = h.get("supportPaint")
+    painted = sp is None or sp > 0
+    held = []
+    for k in keys:
+        why = None
+        if k == "enable_support" and R.get("supports") == "ai":
+            why = "supports follow the AI"
+        elif flexi and k in SUPPORT_KEYS:
+            why = f"flexi - supports stay as the designer set them ({h['flexi'].get('why') or 'flexi'})"
+        elif k == "enable_support" and F[k] == "0" and designer_supports and painted:
+            why = f"the designer painted supports on {sp} faces; they stay on" if sp else "supports stay on - the painted supports could not be counted"
+        elif k == "layer_height" and R.get("minLayer") is not None and float(F[k]) < R["minLayer"]:
+            why = f"layers never below {_fmt_num(R['minLayer'])} mm"
+        if why:
+            res["notes"].append({"key": k, "value": F[k], "reason": "house rule: " + why})
+            continue
+        held.append(k)
+    settings = []
+    for row in res["settings"]:
+        if row.get("key") in held:
+            if not _same(row["key"], row, F[row["key"]]):
+                _note(res["notes"], row, f"you set this for every file ({F[row['key']]})")
+            continue
+        settings.append(row)
+    for k in held:
+        r = {"key": k, "label": FORCE_BY_KEY[k]["label"] + " (house)", "value": F[k], "set": F[k], "why": "house rule"}
+        if FORCE_BY_KEY[k].get("allSlots"):
+            r["allSlots"] = True
+        settings.append(r)
+    return {"settings": settings, "notes": res["notes"]}
+
+
+def _tower_rules(R, res):
+    """The prime tower itself, when the user set it on or off. Runs before the size rules, so with
+    the tower off they have no tower to act on."""
+    if R.get("primeTower") is None:
+        return res
+    settings = []
+    for row in res["settings"]:
+        if row.get("key") == "enable_prime_tower":
+            if not _same("enable_prime_tower", row, R["primeTower"]):
+                _note(res["notes"], row, "the prime tower is always " + ("on" if R["primeTower"] == "1" else "off"))
+            continue
+        settings.append(row)
+    settings.append({"key": "enable_prime_tower", "label": "Prime tower (house)", "value": "On" if R["primeTower"] == "1" else "Off",
+                     "set": R["primeTower"], "why": "house rule"})
+    return {"settings": settings, "notes": res["notes"]}
+
+
+def _prime_rules(ps, R, res):
+    """The prime tower's size, when the user set it. Only for a project that has a tower; rib
+    length only for rib walls."""
     on = [k for k, (rk, _) in PRIME_KEYS.items() if R.get(rk) is not None]
-    if on:
-        kept = []
-        for row in out:
-            if row.get("key") in on:
-                notes.append({"key": row["key"], "value": str(row.get("value") or ""), "reason": f"house rule: the prime tower is the shop's ({_fmt_num(R[PRIME_KEYS[row['key']][0]])})"})
+    if not on:
+        return res
+    kept = []
+    for row in res["settings"]:
+        if row.get("key") in on:
+            want = _fmt_num(R[PRIME_KEYS[row["key"]][0]])
+            if not _same(row["key"], row, want):
+                _note(res["notes"], row, f"the prime tower size is yours ({want})")
+            continue
+        kept.append(row)
+    ai_tower = next((x for x in kept if x.get("key") == "enable_prime_tower"), None)
+    tower = ON.match(_val_of(ai_tower).strip()) if ai_tower else str((ps or {}).get("enable_prime_tower")) == "1"
+    if tower:
+        rib = (ps or {}).get("wipe_tower_wall_type") is None or str(ps.get("wipe_tower_wall_type")) == "rib"
+        for k in on:
+            if k == "wipe_tower_extra_rib_length" and not rib:
                 continue
-            kept.append(row)
-        ai_tower = next((x for x in kept if x.get("key") == "enable_prime_tower"), None)
-        tower = ON.match(_val_of(ai_tower).strip()) if ai_tower else str((ps or {}).get("enable_prime_tower")) == "1"
-        if tower:
-            rib = (ps or {}).get("wipe_tower_wall_type") is None or str(ps.get("wipe_tower_wall_type")) == "rib"
-            for k in on:
-                if k == "wipe_tower_extra_rib_length" and not rib:
-                    continue
-                v = _fmt_num(R[PRIME_KEYS[k][0]])
-                kept.append({"key": k, "label": PRIME_KEYS[k][1], "value": v, "set": v, "why": "house prime tower"})
-        out = kept
-    return brim_rules(ps, R, {"settings": out, "notes": notes})
+            v = _fmt_num(R[PRIME_KEYS[k][0]])
+            kept.append({"key": k, "label": PRIME_KEYS[k][1], "value": v, "set": v, "why": "house prime tower"})
+    return {"settings": kept, "notes": res["notes"]}
 
 
 def brim_rules(ps, R, res):
-    """A brim, when a part has one, is outer only with the shop's gap. Whether there is one is the
+    """A brim, when a part has one, is outer only with the user's gap. Whether there is one is the
     AI's brim_type when it set one, else the project's; no brim stays no brim, and the width stays
-    the AI's. The AI's own gap is replaced by the shop's. Same rule as the Hub's 2.47.8."""
+    the AI's. The AI's own gap is replaced by the user's. Same rule as the Hub's 2.47.8."""
     if R.get("brimGap") is None:
         return res
     settings, notes, ai_type = [], res["notes"], None
     for row in res["settings"]:
         if row.get("key") == "brim_object_gap":
             if normalize("brim_object_gap", _val_of(row)).get("value") == _fmt_num(R["brimGap"]):
-                continue  # the AI already asked for the shop's gap: nothing to report
-            notes.append({"key": "brim_object_gap", "value": str(row.get("value") or ""), "reason": f"house rule: the brim gap is the shop's ({_fmt_num(R['brimGap'])} mm)"})
+                continue  # the AI already asked for the user's gap: nothing to report
+            notes.append({"key": "brim_object_gap", "value": str(row.get("value") or ""), "reason": f"house rule: the brim gap is yours ({_fmt_num(R['brimGap'])} mm)"})
             continue
         if row.get("key") == "brim_type":
             ai_type = ai_type or row
@@ -850,11 +1114,67 @@ def brim_rules(ps, R, res):
     return {"settings": settings, "notes": notes}
 
 
+def _idle_rules(R, res):
+    """The temperature parked heads hold, one number for every filament (allSlots: written over
+    mixed materials too)."""
+    if R.get("idleTemp") is None:
+        return res
+    want = str(R["idleTemp"])
+    settings = []
+    for row in res["settings"]:
+        if row.get("key") == "idle_temperature":
+            if not _same("idle_temperature", row, want):
+                _note(res["notes"], row, f"parked heads hold {want} C")
+            continue
+        settings.append(row)
+    settings.append({"key": "idle_temperature", "label": "Idle temperature (house)", "value": want + " C", "set": want, "why": "house rule", "allSlots": True})
+    return {"settings": settings, "notes": res["notes"]}
+
+
+def _support_rules(ps, R, h, res):
+    """Supports: follow the AI (the Hub's 2.48.3).
+      flexi                          -> supports off
+      AI says on, project has them   -> the project's own support settings
+      AI says on, project has none   -> on, with the AI's settings
+      AI says off                    -> off, unless the designer painted supports (core rule)
+      AI says nothing                -> the project's own setting
+    Fixed support settings (bed only, interface fan, ...) still apply."""
+    if R.get("supports") != "ai":
+        return res
+    if h.get("flexi") and h["flexi"].get("flexi"):
+        settings = [r for r in res["settings"] if r.get("key") != "enable_support"]
+        settings.append({"key": "enable_support", "label": "Supports (flexi)", "value": "off", "set": "0",
+                         "why": f"flexi - no supports ({h['flexi'].get('why') or 'flexi'})"})
+        return {"settings": settings, "notes": res["notes"]}
+    ai = next((r for r in res["settings"] if r.get("key") == "enable_support"), None)
+    if not ai or not ON.match(_val_of(ai).strip()) or str((ps or {}).get("enable_support")) != "1":
+        return res
+    settings = []
+    for r in res["settings"]:
+        if r.get("key") in SUPPORT_KEYS and r.get("key") != "enable_support" and r.get("why") != "house rule":
+            _note(res["notes"], r, "the project already has supports, so its own support settings are used")
+            continue
+        settings.append(r)
+    return {"settings": settings, "notes": res["notes"]}
+
+
+def _flexi_off_rules(h, res):
+    """A model the user marked "flexi - no supports" for this run prints with supports off, painted
+    ones too (the Hub's 2.48.2, from Designer Deck's checkbox). The panel does not offer the mark
+    yet; flexi_for() can pass it as flexi["noSupports"]."""
+    if not (h.get("flexi") and h["flexi"].get("noSupports")):
+        return res
+    settings = [r for r in res["settings"] if r.get("key") != "enable_support"]
+    settings.append({"key": "enable_support", "label": "Supports (flexi)", "value": "off", "set": "0", "why": "marked flexi - no supports"})
+    return {"settings": settings, "notes": res["notes"]}
+
+
 def plan_rows(ps, ai_rows, h):
     """Everything the panel shows: each row is 'apply' (tickable), 'same', 'blocked' or 'advice'."""
     hr = house_rules(ps, ai_rows, h)
     types = [t.strip().upper() for t in as_list((ps or {}).get("filament_type")) if t.strip()]
     one_material = bool(types) and all(t == types[0] for t in types)
+    n_fil = max(len(as_list((ps or {}).get("filament_settings_id"))), len(types), 1)
     rows, seen = [], set()
     for row in hr["settings"]:
         key = str(row.get("key") or "").strip()
@@ -873,15 +1193,18 @@ def plan_rows(ps, ai_rows, h):
         if "error" in n:
             rows.append({**base, "status": "blocked", "reason": n["error"]})
             continue
+        all_slots = bool(row.get("allSlots")) and TUNE[key]["filament"]
         cur = as_list((ps or {}).get(key)) if key in (ps or {}) else []
         cur_now = cur[0] if cur else None
-        if cur and all(c == n["value"] for c in cur):
+        if cur and all(c == n["value"] for c in cur) and not (all_slots and len(cur) < n_fil):
             rows.append({**base, "status": "same", "set": n["value"], "reason": f"already {n['value']}"})
             continue
-        if TUNE[key]["filament"] and not one_material:
+        # RULE: one value for a per-filament key only when every slot holds the same material,
+        # unless the user's preference is one value for every head (idle temperature, interface fan).
+        if TUNE[key]["filament"] and not one_material and not all_slots:
             rows.append({**base, "status": "blocked", "reason": "the slots hold different materials; set it per filament in Orca"})
             continue
-        rows.append({**base, "status": "apply", "set": n["value"], "current": cur_now, "filament": TUNE[key]["filament"]})
+        rows.append({**base, "status": "apply", "set": n["value"], "current": cur_now, "filament": TUNE[key]["filament"], **({"allSlots": True} if all_slots else {})})
     for nt in hr["notes"]:
         rows.append({"key": nt["key"], "label": nt["key"], "value": nt["value"], "why": "", "status": "blocked", "reason": nt["reason"]})
     return rows
@@ -891,23 +1214,41 @@ def plan_rows(ps, ai_rows, h):
 # Prompt and answer
 # =============================================================================
 def house_line(R) -> str:
+    """The HOUSE RULES line of the prompt, built from the user's own preferences, so a preference
+    that is off is not stated either. The same rules are enforced in code after the answer."""
     if R.get("infillPct") is not None:
-        infill = (f"infill is {R['infill']} {R['pattern']} unless the part is structural (it carries a load, takes a screw, clips or hangs something); "
+        pat = f" {R['pattern']}" if R.get("pattern") else ""
+        infill = (f"infill is {R['infill']}{pat} unless the part is structural (it carries a load, takes a screw, clips or hangs something); "
                   f"if it is, set \"structural\" to {{\"is\":true,\"why\":\"...\"}} and give the infill density you want ({R['infill']} or more).")
     else:
-        infill = "infill is yours to choose; when the part is structural (it carries a load, takes a screw, clips or hangs something), also set \"structural\" to {\"is\":true,\"why\":\"...\"}."
+        infill = ("infill is yours to choose; when the part is structural (it carries a load, takes a screw, clips or hangs something), also set \"structural\" to {\"is\":true,\"why\":\"...\"}."
+                  + (f" The infill pattern is always {R['pattern']}." if R.get("pattern") else ""))
     floor = f" Layer height is never below {_fmt_num(R['minLayer'])} mm." if R.get("minLayer") is not None else ""
     pt = [x for x in (f"prime volume {_fmt_num(R['primeVolume'])} mm3" if R.get("primeVolume") is not None else None,
                       f"rib length {_fmt_num(R['ribLength'])} mm" if R.get("ribLength") is not None else None,
                       f"tower brim {_fmt_num(R['towerBrim'])} mm" if R.get("towerBrim") is not None else None) if x]
-    tower = f" The prime tower's size is set by the shop ({', '.join(pt)}) - do not suggest prime tower size changes." if pt else ""
-    if R.get("brimGap") is not None:
-        tower += (f" A brim, when a part needs one, is always outer only (brim_type outer_only) with a {_fmt_num(R['brimGap'])} mm gap "
-                  "(brim_object_gap) - decide only whether a brim is needed and its width.")
-    return ("HOUSE RULES (the shop's own, enforced after you answer - work inside them): " + infill + floor + tower +
-            " On flexi or articulated models, support settings stay exactly as the designer set them - do not suggest support changes for those "
-            "(supports grow into the joint gaps and fuse them). Supports the designer painted stay on. When an area of a non-flexi model needs "
-            "support the designer did not give it, say where in \"watch\" (e.g. \"wing tips overhang - paint supports there\").")
+    tower = ""
+    if R.get("primeTower") == "0":
+        tower = " The prime tower is always off (enable_prime_tower 0) - do not suggest turning it on or changing its size."
+    elif R.get("primeTower") == "1":
+        tower = " The prime tower is always on (enable_prime_tower 1) - do not suggest turning it off."
+    if R.get("primeTower") != "0" and pt:
+        tower += f" The prime tower's size is fixed ({', '.join(pt)}) - do not suggest prime tower size changes."
+    idle = (f" Parked heads hold {R['idleTemp']} C while another head prints (idle_temperature {R['idleTemp']}) - do not suggest idle or standby temperatures."
+            if R.get("idleTemp") is not None else "")
+    brim = (f" A brim, when a part needs one, is always outer only (brim_type outer_only) with a {_fmt_num(R['brimGap'])} mm gap "
+            "(brim_object_gap) - decide only whether a brim is needed and its width." if R.get("brimGap") is not None else "")
+    F = R.get("force") or {}
+    forced = (" These are fixed for every file, so do not suggest them: " + ", ".join(f"{k} {v}" for k, v in F.items()) + ".") if F else ""
+    if R.get("supports") == "ai":
+        sup = (" On flexi or articulated models supports are always off - do not suggest supports for those (supports grow into the joint gaps and fuse them)."
+               " On every other model YOU decide whether supports are needed: always give enable_support (1 or 0); when the project already has supports and"
+               " they are needed, its own support settings are kept. Supports the designer painted stay on.")
+    else:
+        sup = (" On flexi or articulated models, support settings stay exactly as the designer set them - do not suggest support changes for those"
+               " (supports grow into the joint gaps and fuse them). Supports the designer painted stay on.")
+    return ("HOUSE RULES (the user's own, enforced after you answer - work inside them): " + infill + floor + tower + idle + brim + forced + sup +
+            " When an area of a non-flexi model needs support the designer did not give it, say where in \"watch\" (e.g. \"wing tips overhang - paint supports there\").")
 
 
 def model_system(R) -> str:
@@ -1400,7 +1741,9 @@ input,select,textarea{font:inherit;color:var(--fg);background:var(--bg);border:1
   <div class="hint">A project set up for another printer is converted to this one first (a copy, keeping its colors), so the answer is for the machine you print on.</div>
   <div class="row" style="margin-top:6px"><button id="reftpl">Refresh printer template</button></div>
   <h2>House rules</h2>
-  <div class="hint">Enforced in code after the answer. Leave a field blank to turn that rule off.</div>
+  <div class="hint">Your own preferences, enforced in code after the answer. Leave a field blank to turn it off. Safety checks (allowed settings, ranges, painted and flexi supports) always apply.</div>
+  <div class="row" style="margin-top:6px"><select id="preset"></select><button id="usepreset">Fill in</button></div>
+  <div class="hint">Fills the fields below with a preset. Nothing changes until you press Save.</div>
   <div class="grid">
     <div><label class="f" for="infill">Infill %</label><input id="infill" inputmode="decimal"></div>
     <div><label class="f" for="pattern">Infill pattern</label><select id="pattern"></select></div>
@@ -1409,8 +1752,12 @@ input,select,textarea{font:inherit;color:var(--fg);background:var(--bg);border:1
     <div><label class="f" for="ribLength">Tower rib length (mm)</label><input id="ribLength" inputmode="decimal"></div>
     <div><label class="f" for="towerBrim">Tower brim (mm)</label><input id="towerBrim" inputmode="decimal"></div>
     <div><label class="f" for="brimGap">Part brim gap (mm)</label><input id="brimGap" inputmode="decimal"></div>
+    <div><label class="f" for="primeTower">Prime tower</label><select id="primeTower"><option value="">Not set</option><option value="1">Always on</option><option value="0">Always off</option></select></div>
+    <div><label class="f" for="idleTemp">Idle head temp (C)</label><input id="idleTemp" inputmode="numeric"></div>
+    <div><label class="f" for="supports">Supports</label><select id="supports"><option value="">AI suggests changes</option><option value="ai">Follow the AI</option></select></div>
   </div>
-  <div class="hint">With a brim gap set, every brim is outer only with that gap. Blank keeps the project's brim.</div>
+  <div class="hint">With a brim gap set, every brim is outer only with that gap. Blank keeps the project's brim. Idle temp is what a parked tool head holds while another prints, for every filament. Follow the AI: the AI turns supports on or off, and flexi models get none.</div>
+  <details id="forcebox" style="margin-top:8px"><summary>Settings fixed for every file</summary><div id="force"></div></details>
   <label class="f" for="flexi">Flexi designers (one per line)</label>
   <textarea id="flexi" rows="3"></textarea>
   <div class="hint">Models by these designers keep their support settings. A model named Flexi or Articulated always does.</div>
@@ -1488,10 +1835,37 @@ function fillCfg(){
   $('clearkey').hidden=c.key_source!=='saved';
   if(cfgFilled) return; cfgFilled=true;
   $('model').innerHTML=c.models.map(m=>'<option value="'+esc(m.id)+'">'+esc(m.label)+'</option>').join(''); $('model').value=c.model;
-  $('pattern').innerHTML=c.patterns.map(p=>'<option>'+esc(p)+'</option>').join(''); $('pattern').value=c.house.pattern;
-  for(const k of ['infill','minLayer','primeVolume','ribLength','towerBrim','brimGap']) $(k).value=c.house[k]==null?'':c.house[k];
+  $('pattern').innerHTML='<option value="">Not set</option>'+c.patterns.map(p=>'<option>'+esc(p)+'</option>').join('');
+  $('preset').innerHTML=c.presets.map(p=>'<option value="'+esc(p.id)+'">'+esc(p.label)+'</option>').join('');
+  $('force').innerHTML=forceHtml(c.forceMeta);
+  fillHouse(c.house, c.flexi);
   $('target').innerHTML='<option value="">Keep the project\'s printer</option>'+c.printers.map(n=>'<option value="'+esc(n)+'">'+esc(n)+'</option>').join(''); $('target').value=c.target||'';
-  $('flexi').value=(c.flexi||[]).join('\n');
+}
+const HK=['infill','pattern','minLayer','primeVolume','ribLength','towerBrim','brimGap','primeTower','idleTemp','supports'];
+function forceHtml(meta){
+  let h='', g=null;
+  for(const r of meta){
+    if(r.group!==g){ if(g!==null) h+='</div>'; g=r.group; h+='<div class="hint" style="margin-top:6px"><b>'+esc(g)+'</b></div><div class="grid">'; }
+    const id='f_'+r.key, lab=esc(r.label)+(r.unit?' ('+esc(r.unit)+')':'');
+    let ctl;
+    if(r.kind==='bool') ctl='<select id="'+id+'"><option value="">Not set</option><option value="1">On</option><option value="0">Off</option></select>';
+    else if(r.kind==='enum') ctl='<select id="'+id+'"><option value="">Not set</option>'+r.vals.map(v=>'<option>'+esc(v)+'</option>').join('')+'</select>';
+    else ctl='<input id="'+id+'" inputmode="decimal" placeholder="'+esc(r.lo)+'-'+esc(r.hi)+'">';
+    h+='<div><label class="f" for="'+id+'">'+lab+'</label>'+ctl+'</div>';
+  }
+  return h+(g!==null?'</div>':'');
+}
+function fillHouse(house, flexi){
+  for(const k of HK) $(k).value=house[k]==null?'':house[k];
+  const F=house.force||{};
+  for(const r of S.settings.forceMeta) $('f_'+r.key).value=F[r.key]==null?'':F[r.key];
+  $('forcebox').open=Object.keys(F).length>0;
+  $('flexi').value=(flexi||[]).join('\n');
+}
+function readHouse(){
+  const house={}; for(const k of HK) house[k]=$(k).value.trim();
+  house.force={}; for(const r of S.settings.forceMeta){ const v=$('f_'+r.key).value.trim(); if(v) house.force[r.key]=v; }
+  return house;
 }
 orca.onMessage(m=>{
   if(!m) return;
@@ -1506,13 +1880,14 @@ function showCfg(on){ $('main').hidden=on; $('cfg').hidden=!on; $('gear').textCo
 $('gear').onclick=()=>showCfg($('cfg').hidden);
 $('back').onclick=()=>showCfg(false);
 $('save').onclick=()=>{
-  const house={}; for(const k of ['infill','minLayer','primeVolume','ribLength','towerBrim','brimGap']) house[k]=$(k).value.trim(); house.pattern=$('pattern').value;
+  const house=readHouse();
   send('save_settings',{key:$('key').value.trim(),model:$('model').value,target:$('target').value,house:house,flexi:$('flexi').value.split('\n').map(s=>s.trim()).filter(Boolean)});
   $('key').value='';
 };
 $('test').onclick=()=>{ send('test',{key:$('key').value.trim(),model:$('model').value}); $('cfgstatus').className='status'; $('cfgstatus').textContent='Testing...'; };
 $('clearkey').onclick=()=>send('clear_key');
 $('reftpl').onclick=()=>send('refresh_template');
+$('usepreset').onclick=()=>{ const p=S.settings.presets.find(x=>x.id===$('preset').value); if(p){ fillHouse(p.house,p.flexi); $('cfgstatus').className='status'; $('cfgstatus').textContent='Preset filled in. Press Save to keep it.'; } };
 send('hello');
 })();
 </script></body></html>"""
@@ -1606,16 +1981,12 @@ if orca is not None:
         def _settings_view(self):
             c = self._cfg()
             k, src = self._key(c)
-            R = house_conf(c.get("house"))
-            house = {x: (None if R[x] is None else _fmt_num(R[x])) for x in ("minLayer", "primeVolume", "ribLength", "towerBrim", "brimGap")}
-            house["infill"] = None if R["infillPct"] is None else _fmt_num(R["infillPct"])
-            house["pattern"] = R["pattern"]
             names = list(getattr(self, "_printer_names", []) or [])
             return {"key_set": bool(k), "key_tail": k[-4:] if k else None, "key_source": src,
                     "target": resolve_target(c.get("targetPrinter"), names), "printers": names,
                     "model": c.get("model") if c.get("model") in MODELS else MODEL_DEFAULT,
                     "models": [{"id": i, "label": m["label"]} for i, m in MODELS.items()],
-                    "house": house, "patterns": PATTERNS, "flexi": c.get("flexiDesigners") or []}
+                    **house_view(c)}
 
         # ---- state pushed to the page ------------------------------------------
         def _post(self, **extra):
@@ -1863,7 +2234,7 @@ if orca is not None:
             c = self._cfg()
             key, _ = self._key(c)
             model = c.get("model") if c.get("model") in MODELS else MODEL_DEFAULT
-            rules = house_conf(c.get("house"))
+            rules = rules_for_config(c)
             g = gather(msg["copy"], msg.get("plate_index") or 0, msg.get("name"))
             st["project"] = {"name": msg.get("name"), "plate": g["plate"]["n"], "of": g["plate"]["of"]}
             st["ps"] = g["ps"]
@@ -1925,9 +2296,11 @@ if orca is not None:
                 c["api_key"] = k
             if msg.get("model") in MODELS:
                 c["model"] = msg["model"]
-            h = msg.get("house") if isinstance(msg.get("house"), dict) else {}
-            c["house"] = {x: (str(h.get(x)).strip() if h.get(x) is not None else "") for x in ("infill", "minLayer", "primeVolume", "ribLength", "towerBrim", "brimGap", "pattern")}
-            c["flexiDesigners"] = [str(x)[:80] for x in (msg.get("flexi") or [])][:100]
+            house, flexi, err = house_from_message(msg)
+            if err:
+                self._post(type="cfg", error=err)
+                return
+            c["house"], c["flexiDesigners"] = house, flexi
             if "target" in msg:
                 c["targetPrinter"] = str(msg.get("target") or "")
             ok = self.save_config(json.dumps(c))
