@@ -14,6 +14,11 @@ import aviator_companion as AC  # noqa: E402
 from aviator_companion import cli, config, engine, slicers  # noqa: E402
 from test_geometry import _object, _sphere  # noqa: E402
 
+# The real module values, taken before conftest points them away from this computer; a test that
+# checks detection itself puts them back with fake file checks, so nothing real is looked at.
+REAL_ROOTS = dict(slicers.SYSTEM_ROOTS)
+REAL_RUNNING = slicers.running
+
 V, T = _sphere(0, 0, 20, 20, 24, 12)
 KEY = "sk-ant-" + "k" * 30
 PS = {"printer_settings_id": "Snapmaker U1 (0.4 nozzle)", "printer_model": "Snapmaker U1", "print_settings_id": "0.20mm Standard",
@@ -193,7 +198,12 @@ def test_detect_on_windows():
     assert [x["flavor"] for x in found] == ["snapmaker", "orca"]
 
 
-def test_detect_on_mac_and_linux():
+def test_detect_on_mac_and_linux(monkeypatch):
+    monkeypatch.setattr(slicers, "SYSTEM_ROOTS", REAL_ROOTS)
+    _detect_on_mac_and_linux()
+
+
+def _detect_on_mac_and_linux():
     found = slicers.detect(env={}, platform="darwin", exists=lambda p: p in ("/Applications/BambuStudio.app", "/Users/d/Applications/OrcaSlicer.app"),
                            home="/Users/d")
     assert found == [{"flavor": "bambu", "label": "Bambu Studio", "path": "/Applications/BambuStudio.app"},
@@ -209,9 +219,10 @@ def test_detect_on_mac_and_linux():
 def test_paths_do_not_depend_on_the_computer_running_them(monkeypatch):
     """The answers for each OS are the same when this runs on Windows (os.path = ntpath)."""
     import ntpath
+    monkeypatch.setattr(slicers, "SYSTEM_ROOTS", REAL_ROOTS)
     monkeypatch.setattr(os, "path", ntpath)
     test_config_paths_per_os()
-    test_detect_on_mac_and_linux()
+    _detect_on_mac_and_linux()
     test_detect_on_windows()
     assert slicers.import_command("/Applications/OrcaSlicer.app", "m.stl", "o.3mf", {}, "darwin")[0] == "/Applications/OrcaSlicer.app/Contents/MacOS/OrcaSlicer"
 
@@ -617,3 +628,174 @@ def test_preset_problems_reach_the_user_readably(env, slicer, tmp_path):
     c["presets"]["process"] = "No such process"
     with pytest.raises(engine.FlightError, match="No process preset named 'No such process'"):
         engine.analyze(_stl(tmp_path), c, cfg_path=env.cfg)
+
+
+# ---- 0.6.2: Windows exit codes, same program, open slicers, isolation ---------------------------
+@pytest.mark.parametrize("code,want", [
+    (0xFFFFFFE8, False),   # -24: file version not supported (seen on Danny's computer)
+    (0xFFFFFFEF, False),   # -17: process not compatible
+    (-24, False), (-17, False), (1, False),
+    (0xC0000005, True),    # access violation (Snapmaker Orca 2.4.2's import crash)
+    (0xC0000409, True), (0x80000003, True), (-1073741819, True)])
+def test_windows_exit_codes(code, want):
+    assert slicers.is_crash(code, "win32") is want
+
+
+def test_signed_exit_codes():
+    assert slicers.signed_code(0xFFFFFFE8, "win32") == -24
+    assert slicers.signed_code(0xFFFFFFEF, "win32") == -17
+    assert slicers.signed_code(1, "win32") == 1
+    assert slicers.signed_code(232, "linux") == -24      # exit(-24) on POSIX
+    assert slicers.signed_code(139, "linux") == 139      # a crash stays what it is
+
+
+def test_windows_version_refusal_is_explained_not_retried(tmp_path):
+    out = str(tmp_path / "o.3mf")
+    log = "Version Check: File Version 2.7.1.62 not supported by current cli version 2.4.2\n"
+    with pytest.raises(slicers.ImportFailed) as e:   # with the log line
+        slicers.import_model("C:\\OrcaSlicer\\orca-slicer.exe", "m.3mf", out, {}, run=fake_cli(0xFFFFFFE8, log), platform="win32")
+    assert e.value.kind == "version" and "2.7.1.62" in str(e.value)
+    with pytest.raises(slicers.ImportFailed) as e:   # with only the exit code
+        slicers.import_model("C:\\OrcaSlicer\\orca-slicer.exe", "m.3mf", out, {}, run=fake_cli(0xFFFFFFE8), platform="win32")
+    assert e.value.kind == "version" and "newer slicer" in str(e.value)
+    with pytest.raises(slicers.ImportFailed) as e:
+        slicers.import_model("C:\\OrcaSlicer\\orca-slicer.exe", "m.stl", out, {}, run=fake_cli(0xFFFFFFEF), platform="win32")
+    assert e.value.kind == "error" and "not made for this printer" in str(e.value) and "crash" not in str(e.value)
+    with pytest.raises(slicers.ImportFailed) as e:
+        slicers.import_model("C:\\S\\snapmaker-orca.exe", "m.stl", out, {}, run=fake_cli(0xC0000005), platform="win32")
+    assert e.value.kind == "crash" and "save your work" in str(e.value)
+
+
+def test_same_program_ignores_case_and_slashes_on_windows(monkeypatch):
+    monkeypatch.setattr(slicers, "SYSTEM_ROOTS", REAL_ROOTS)
+    a = "C:/Program Files/Snapmaker_Orca/snapmaker-orca.exe"
+    assert slicers.same_program(a, "C:\\Program Files\\Snapmaker_Orca\\snapmaker-orca.exe")
+    assert slicers.same_program(a, "c:\\program files\\snapmaker_orca\\Snapmaker-Orca.exe")
+    assert slicers.same_program(a, "C:\\Program Files\\Snapmaker_Orca\\..\\Snapmaker_Orca\\snapmaker-orca.exe")
+    assert not slicers.same_program(a, "C:\\Program Files\\OrcaSlicer\\orca-slicer.exe")
+    assert not slicers.same_program("/opt/Orca", "/opt/orca")              # POSIX names are case-sensitive
+    assert slicers.same_program("/opt/orca/", "/opt/orca")
+    assert slicers.same_program("flatpak:io.x", "flatpak:io.x") and not slicers.same_program("flatpak:io.x", "/io.x")
+    found = slicers.detect(env={"ProgramFiles": "C:\\Program Files", "ProgramW6432": "c:\\program files"}, platform="win32",
+                           exists=lambda p: p.lower().endswith("snapmaker-orca.exe"))
+    assert len(found) == 1                                                  # listed once, not once per spelling
+
+
+def _flat_stub(monkeypatch):
+    from aviator_companion import presets as P
+    monkeypatch.setattr(P, "flatten_set", lambda presets, index: {"machine": {"type": "machine", "name": "M", "from": "User", "gcode_flavor": "klipper"},
+                                                                  "process": None, "filaments": [], "printer_system_name": "M"})
+
+
+def test_fallback_never_retries_the_same_slicer_spelled_differently(env, monkeypatch, tmp_path):
+    _flat_stub(monkeypatch)
+    snap = "C:\\Program Files\\Snapmaker_Orca\\snapmaker-orca.exe"
+    calls = []
+
+    def fake_import(exe, model, out, files, **kw):
+        calls.append(exe)
+        if slicers.same_program(exe, snap):
+            raise slicers.ImportFailed("crash", "snapmaker-orca.exe's command line crashed.")
+        project(out, ps={"gcode_flavor": "klipper"})
+        return out
+    monkeypatch.setattr(slicers, "import_model", fake_import)
+    monkeypatch.setattr(slicers, "detect", lambda *a, **k: [{"flavor": "snapmaker", "label": "Snapmaker Orca", "path": "C:/Program Files/Snapmaker_Orca/snapmaker-orca.exe"},
+                                                            {"flavor": "orca", "label": "OrcaSlicer", "path": "C:/Program Files/OrcaSlicer/orca-slicer.exe"}])
+    c = config.load(env.cfg)
+    c["slicer"] = {"path": snap, "flavor": "snapmaker"}
+    c["presets"] = {"machine": "M"}
+    src, made = engine.prepare(_stl(tmp_path), c, env.cfg)
+    assert calls == [snap, "C:/Program Files/OrcaSlicer/orca-slicer.exe"]
+    assert "OrcaSlicer made the project" in made["note"]
+
+
+def test_an_open_slicer_is_not_run_without_asking(env, monkeypatch, tmp_path):
+    _flat_stub(monkeypatch)
+    calls, asked = [], []
+
+    def fake_import(exe, model, out, files, **kw):
+        calls.append(exe)
+        project(out)
+        return out
+    monkeypatch.setattr(slicers, "import_model", fake_import)
+    monkeypatch.setattr(slicers, "running", lambda exe, *a, **k: "snap" in exe)
+    c = config.load(env.cfg)
+    c["slicer"] = {"path": "/opt/snapmaker-orca", "flavor": "snapmaker"}
+    c["presets"] = {"machine": "M"}
+    with pytest.raises(engine.FlightError, match="Snapmaker Orca is open.*Save your work in Snapmaker Orca first"):
+        engine.prepare(_stl(tmp_path), c, env.cfg)                       # nobody to ask: stop
+    assert calls == []
+    with pytest.raises(engine.FlightError, match="is open"):
+        engine.prepare(_stl(tmp_path), c, env.cfg, confirm=lambda m: asked.append(m) or False)
+    assert calls == [] and "closed a few minutes after" in asked[0]
+    engine.prepare(_stl(tmp_path), c, env.cfg, confirm=lambda m: True)
+    assert calls == ["/opt/snapmaker-orca"]
+
+
+def test_an_open_fallback_slicer_is_skipped_unless_allowed(env, monkeypatch, tmp_path):
+    _flat_stub(monkeypatch)
+    calls = []
+
+    def fake_import(exe, model, out, files, **kw):
+        calls.append(exe)
+        if exe == "/opt/snapmaker-orca":
+            raise slicers.ImportFailed("crash", "snapmaker-orca's command line crashed.")
+        project(out, ps={"gcode_flavor": "klipper"})
+        return out
+    monkeypatch.setattr(slicers, "import_model", fake_import)
+    monkeypatch.setattr(slicers, "running", lambda exe, *a, **k: exe == "/opt/orca-slicer")
+    monkeypatch.setattr(slicers, "detect", lambda *a, **k: [{"flavor": "orca", "label": "OrcaSlicer", "path": "/opt/orca-slicer"}])
+    c = config.load(env.cfg)
+    c["slicer"] = {"path": "/opt/snapmaker-orca", "flavor": "snapmaker"}
+    c["presets"] = {"machine": "M"}
+    with pytest.raises(engine.FlightError, match=r"OrcaSlicer \(skipped: it is open\)"):
+        engine.prepare(_stl(tmp_path), c, env.cfg, confirm=lambda m: False)
+    assert calls == ["/opt/snapmaker-orca"]
+
+
+def test_cli_stops_with_the_warning_when_the_slicer_is_open(env, capsys, monkeypatch, tmp_path):
+    _flat_stub(monkeypatch)
+    monkeypatch.setattr(slicers, "running", lambda *a, **k: True)
+    monkeypatch.setattr(slicers, "import_model", lambda exe, model, out, files, **kw: project(out))
+    env.c["slicer"] = {"path": "/opt/snapmaker-orca", "flavor": "snapmaker"}
+    env.c["presets"] = {"machine": "M"}
+    config.save(env.c, env.cfg)
+    stl = _stl(tmp_path)
+    code, out, err = run(env, capsys, "analyze", stl)
+    assert code == 1 and "Snapmaker Orca is open" in err and "Save your work" in err
+    code, out, err = run(env, capsys, "analyze", stl, "--yes")
+    assert code == 0 and "Snapmaker Orca is open" in err                   # still shown, then it goes on
+
+
+def test_running_on_each_platform(tmp_path):
+    def tasklist(rows):
+        return lambda argv, **kw: subprocess.CompletedProcess(argv, 0, rows, "")
+    yes = '"snapmaker-orca.exe","4321","Console","1","312,000 K"\n'
+    no = "INFO: No tasks are running which match the specified criteria.\n"
+    exe = "C:\\Program Files\\Snapmaker_Orca\\snapmaker-orca.exe"
+    assert REAL_RUNNING(exe, "win32", run=tasklist(yes)) is True
+    assert REAL_RUNNING(exe, "win32", run=tasklist(no)) is False
+    seen = []
+    REAL_RUNNING(exe, "win32", run=lambda argv, **kw: seen.append(argv) or subprocess.CompletedProcess(argv, 0, no, ""))
+    assert seen[0][:3] == ["tasklist", "/FI", "IMAGENAME eq snapmaker-orca.exe"]
+    ps = "/sbin/launchd\n/Applications/OrcaSlicer.app/Contents/MacOS/OrcaSlicer\n"
+    assert REAL_RUNNING("/Applications/OrcaSlicer.app", "darwin", run=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, ps, "")) is True
+    assert REAL_RUNNING("/Applications/BambuStudio.app", "darwin", run=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, ps, "")) is False
+    proc = tmp_path / "proc"
+    (proc / "12").mkdir(parents=True)
+    (proc / "12" / "cmdline").write_bytes(b"/usr/bin/orca-slicer\0--some\0")
+    (proc / "self").mkdir()
+    assert REAL_RUNNING("/usr/bin/orca-slicer", "linux", proc=str(proc)) is True
+    assert REAL_RUNNING("/usr/bin/bambu-studio", "linux", proc=str(proc)) is False
+    assert REAL_RUNNING("/usr/bin/orca-slicer", "linux", proc=str(tmp_path / "none")) is None
+    assert REAL_RUNNING(exe, "win32", run=lambda *a, **k: (_ for _ in ()).throw(OSError("no tasklist"))) is None
+
+
+def test_tests_never_see_this_computer(tmp_path):
+    """conftest's isolation holds: no installed slicer, no real profile folder."""
+    assert slicers.detect() == []
+    assert slicers.running("/usr/bin/anything") is False
+    for d in config.config_dir(), os.path.expanduser("~"), os.environ["APPDATA"]:
+        assert "computer" in d                                             # conftest's temporary folder
+    idx = engine.preset_index({"slicer": {"flavor": "snapmaker"}}, {"path": "/nowhere/snapmaker-orca", "flavor": "snapmaker"}, {})
+    assert idx.roots == []                                                 # the real %APPDATA%\Snapmaker_Orca is never read

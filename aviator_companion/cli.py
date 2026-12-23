@@ -82,8 +82,22 @@ def _status(args):
     return None if getattr(args, "json", False) else (lambda s: print("  " + s + "...", file=sys.stderr))
 
 
+def _confirm(args):
+    """How the command line answers "that slicer is open, go on?": --yes says yes (after showing
+    the warning), a terminal asks, anything else (a script) stops with the warning."""
+    def ask(msg):
+        print("\n" + msg, file=sys.stderr)
+        if getattr(args, "yes", False):
+            return True
+        if not sys.stdin or not sys.stdin.isatty():
+            return False
+        return _ask("Have you saved your work there, and should Aviator go on?")
+    return ask
+
+
 def _analyze(args, c):
-    return engine.analyze(args.file, c, plate=max(args.plate - 1, 0), fresh=args.fresh, cfg_path=args.config, on_status=_status(args))
+    return engine.analyze(args.file, c, plate=max(args.plate - 1, 0), fresh=args.fresh, cfg_path=args.config,
+                          on_status=_status(args), confirm=_confirm(args))
 
 
 def cmd_analyze(args, c):
@@ -228,8 +242,10 @@ def parser():
     s.add_argument("--no-open", action="store_true", help="do not offer to open the copy")
     s = file_cmd("analyze", "show the settings sheet")
     s.add_argument("--json", action="store_true")
+    s.add_argument("--yes", action="store_true", help="go on even if the slicer is open (after saving your work there)")
     s = file_cmd("apply", "write the optimized copy to the library")
     s.add_argument("--only", help="comma-separated setting keys to apply (default: every change)")
+    s.add_argument("--yes", action="store_true", help="go on even if the slicer is open (after saving your work there)")
     s.add_argument("--open", action="store_true", help="open the copy in your slicer")
     s = sub.add_parser("library", help="list the optimized copies")
     s.add_argument("--json", action="store_true")
