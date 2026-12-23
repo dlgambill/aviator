@@ -6,7 +6,7 @@ port to the old outputs. Run with  python3 -m pytest tests
 """
 import io, math, os, sys, zipfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import ai_settings_advisor as A
+import aviator as A
 
 
 def _sphere(cx, cy, cz, r, nu, nv):
