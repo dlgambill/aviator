@@ -2,14 +2,14 @@
 
 Aviator is a plugin for OrcaSlicer. Open a model, press **Flight**, and an AI model of your choice (Claude, Gemini or OpenAI, with your own API key) looks at the plate and tells you which slicer settings this particular model needs and why. You tick the changes you want and apply them. Aviator then keeps an optimized copy of the project in a library folder, so the next time you print that model the settings are already there.
 
-It is one Python file with no dependencies. It runs inside OrcaSlicer and talks to nothing except the AI provider you pick.
+It is one Python file with no dependencies. It runs inside OrcaSlicer and talks to nothing except the AI provider you pick. For slicers without a plugin system there is a companion program that does the same from outside the slicer ([see below](#aviator-for-other-slicers-the-companion)).
 
 ## Requirements
 
 - **OrcaSlicer 2.5.4 or newer.** Aviator uses OrcaSlicer's Python plugin system, which first shipped in 2.5.
 - An API key for one of: Claude (Anthropic), Gemini (Google) or OpenAI. Each analysis costs you about one or two cents with the default models (see [Cost](#cost)).
 
-**Not supported yet:** slicers based on OrcaSlicer or Bambu Studio that do not have OrcaSlicer's plugin system, such as Snapmaker Orca, Flash Studio and Bambu Studio. Aviator cannot load in them. A companion app for those slicers is planned but does not exist yet.
+**Other slicers:** Snapmaker Orca, Flash Studio (Orca-Flashforge), Bambu Studio and OrcaSlicer before 2.5 have no plugin system, so the plugin cannot load in them. Use the **Aviator companion** instead, a small program that runs beside your slicer: see [Aviator for other slicers](#aviator-for-other-slicers-the-companion).
 
 ## Install
 
@@ -107,12 +107,85 @@ A typical analysis costs about one to two cents with Claude Sonnet 5.5 (GPT-6.2 
 
 ## Limits
 
-- Only OrcaSlicer 2.5.4 or newer. Forks without OrcaSlicer's plugin system (Snapmaker Orca, Flash Studio, Bambu Studio) are not supported yet.
+- The plugin needs OrcaSlicer 2.5.4 or newer. For other slicers use the companion (below).
 - The AI works from measurements and one rendered picture, not from the full mesh. It can miss things a person would see by turning the model around, so read the sheet before you apply it.
 - Aviator measures the plate you have selected. A project with several plates is analyzed one plate at a time.
 - Only the settings on Aviator's list can be applied automatically; anything else comes back as advice.
 - The AI's answer can differ between runs and between providers. Your house rules and the safety rules are the parts that never vary.
 - It has been tested offline against OrcaSlicer's plugin interface; report problems with the OrcaSlicer version and the message from the panel.
+
+## Aviator for other slicers (the companion)
+
+The companion does what the plugin does for slicers that cannot load plugins: **Snapmaker Orca, Flash Studio / Orca-Flashforge, Bambu Studio, and OrcaSlicer before 2.5.** It is a separate small program. Instead of editing your presets inside the slicer, it writes an optimized copy of your project into the Aviator library with the new settings already in it, and opens that copy in your slicer.
+
+It uses the same measurements, AI prompt, providers, safety rules, house rules and library as the plugin (it runs the plugin's own file, `aviator.py`, as its engine), so a model you optimized with one is recognized by the other.
+
+### What you need
+
+- **Python 3.12 or newer** from python.org (on Windows, tick "Add python.exe to PATH" and keep the "py launcher" option). Nothing else to install.
+- `aviator-companion.pyz` (build it with `python tools/build.py`, it lands in `dist/`).
+- An API key for Claude, Gemini or OpenAI, as for the plugin.
+
+### Use it (Windows)
+
+1. Save your model in your slicer as a project (**File > Save project as**, a `.3mf`), with the printer and filament you want selected.
+2. Double-click `aviator-companion.pyz`, or run `py aviator-companion.pyz` in a terminal. The Aviator window opens.
+3. **Settings**: choose the provider, paste your key, **Save**. Leave **Slicer program** blank to use the slicer Aviator finds, or paste the path of its `.exe` (for example `C:\Program Files\Snapmaker_Orca\snapmaker-orca.exe`).
+4. **Choose file...**, pick the project, press **Flight**. You get the same settings sheet as the plugin: current value, new value and the reason for each change, plus what it will not change and why.
+5. Untick anything you do not want and press **Apply ticked changes**. The copy is saved to your library folder (default `Documents\Aviator Library`) with a note of what changed. **Your own file is never changed.**
+6. Press **Open in slicer**. The copy opens with the new values shown as edits to your presets, so you can see each one and revert it.
+
+The next time you fly the same model (even renamed or moved on the bed), the companion recognizes it from the library and reuses the saved answer without asking the AI again. **Ask the AI again** forces a fresh answer.
+
+### Command line
+
+The same steps from a terminal (`py aviator-companion.pyz` on Windows, `python3 aviator-companion.pyz` elsewhere):
+
+```
+aviator-companion config set-key anthropic          # asks for the key without showing it
+aviator-companion config set provider anthropic
+aviator-companion fly "Benchy.3mf"                  # sheet, then: apply? open?
+aviator-companion analyze "Benchy.3mf"              # sheet only (add --json for scripts)
+aviator-companion apply "Benchy.3mf" --only brim_width,wall_loops --open
+aviator-companion library                           # the optimized copies
+aviator-companion open "Benchy"                     # a library copy, in your slicer
+aviator-companion slicers                           # which slicers it found
+aviator-companion config show                       # settings (keys are never printed)
+aviator-companion config set house.infill 12        # a house rule; "config set" lists them all
+aviator-companion config set preset farm            # a ready-made set of house rules
+```
+
+`apply` reuses the answer `analyze` got, so the second step costs nothing.
+
+**STL and STEP files.** The companion can ask your slicer's own command line to make a project from a model file. Export your printer, process and filament presets from the slicer as `.json` files once, then:
+
+```
+aviator-companion config set-presets --machine printer.json --process process.json --filament pla.json
+aviator-companion fly "part.step"
+```
+
+Close the slicer first: a running slicer can swallow the request. If that does not work for your slicer, save the model as a project in the slicer and fly the `.3mf`.
+
+### Settings and keys
+
+Settings live in one file in your user profile: `%APPDATA%\Aviator\companion.json` on Windows, `~/Library/Application Support/Aviator/companion.json` on macOS, `~/.config/aviator/companion.json` on Linux. The answer cache and imported projects sit beside it.
+
+**Your API keys are stored in that file in plain text, not encrypted.** Anyone who can read your user account's files can read them. On macOS and Linux the file is readable by you only; on Windows it has your profile folder's permissions. If that worries you, set `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` or `OPENAI_API_KEY` in your environment instead and leave the key out of Settings.
+
+The companion's settings are separate from the plugin's; set the key and house rules in each. What leaves your computer is the same as for the plugin (see [Privacy](#privacy)).
+
+### Slicers it finds
+
+| Slicer | Windows | macOS | Linux |
+| --- | --- | --- | --- |
+| Snapmaker Orca | `Program Files\Snapmaker_Orca\snapmaker-orca.exe` | `/Applications/Snapmaker Orca.app` | `snapmaker-orca` on the PATH, AppImage in ~/Applications or ~/Downloads |
+| Flash Studio / Orca-Flashforge | `Program Files\Flash Studio\flash-studio.exe`, `Program Files\Orca-Flashforge\orca-flashforge.exe` | `Flash Studio.app`, `Orca-Flashforge.app` | on the PATH, AppImage |
+| Bambu Studio | `Program Files\Bambu Studio\bambu-studio.exe` | `BambuStudio.app` | `bambu-studio`, flatpak, AppImage |
+| OrcaSlicer | `Program Files\OrcaSlicer\orca-slicer.exe` | `OrcaSlicer.app` | `orca-slicer`, flatpak, AppImage |
+
+If yours is elsewhere, set it: `config set slicer "<path>"` (or Settings in the window). The companion opens a copy in the slicer the project came from when that one is installed.
+
+**Settings a slicer does not have are never written.** Each project carries the full list of settings its slicer knows, and the companion only writes a setting that is on that list. On top of that, a small table lists what Aviator knows to be missing in each slicer (for example Bambu Studio has no idle temperature for parked tool heads). Such a row shows under **Not applied** with the reason.
 
 ## Updating from "AI Settings Advisor"
 
@@ -130,7 +203,9 @@ The answer cache and printer templates are not carried over, so the first Flight
 python tools/build.py
 ```
 
-checks the plugin header OrcaSlicer reads (name, version, description, author), that the header version matches the code, that it declares no dependencies and imports only the Python standard library, and that it compiles. It then writes `dist/aviator.py`, the file you install, and `dist/aviator-<version>.zip` with the same file and this README for a download page. The installed file must stay named `aviator.py`.
+checks the plugin header OrcaSlicer reads (name, version, description, author), that the header version matches the code, that it declares no dependencies and imports only the Python standard library, and that it compiles. It then writes `dist/aviator.py`, the file you install, and `dist/aviator-<version>.zip` with the same file and this README for a download page, and `dist/aviator-companion.pyz`, the companion for other slicers (the same `aviator.py` plus the `aviator_companion` package, runnable with `python aviator-companion.pyz`). The installed plugin file must stay named `aviator.py`.
+
+From a checkout you can also run the companion directly: `python -m aviator_companion --help`.
 
 ## Tests
 
