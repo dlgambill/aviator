@@ -1,9 +1,10 @@
 """Offline tests: run with  python3 -m pytest tests  (no Orca needed)."""
 import json, os, re, sys, types
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import ai_settings_advisor as A
+import aviator as A
 
-DATA = os.environ.get("ADVISOR_TESTDATA", "/mnt/user-data/uploads/orca-ai-advisor/testdata")
+HERE = os.path.dirname(os.path.abspath(__file__))
+DATA = os.environ.get("AVIATOR_TESTDATA") or os.path.join(os.path.dirname(HERE), "testdata")
 PS = {"enable_support": "0", "enable_prime_tower": "1", "layer_height": "0.2", "brim_type": "auto_brim",
       "sparse_infill_density": "15%", "sparse_infill_pattern": "grid", "nozzle_temperature": ["220", "220"],
       "filament_type": ["PLA", "PLA"], "filament_settings_id": ["Generic PLA", "Generic PLA"], "support_type": "tree(auto)"}
@@ -169,7 +170,7 @@ def test_resolve_target_printer():
     assert A.resolve_target(None, names, legacy=True) == ""
 
 
-def test_brim_gap_matching_shop_is_quiet():
+def test_brim_gap_matching_house_rule_is_quiet():
     plan = A.plan_rows(dict(PS, brim_type="auto_brim"), [{"key": "brim_object_gap", "value": "0.2 mm", "set": "0.2"}], {"rules": A.house_conf({})})
     assert not [r for r in plan if r["key"] == "brim_object_gap" and r["status"] == "blocked"]
 
