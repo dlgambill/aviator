@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["numpy"]
+# dependencies = []
 #
 # [tool.orcaslicer.plugin]
 # name = "AI Settings Advisor"
@@ -41,6 +41,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
 import queue
 import re
@@ -48,11 +49,6 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
-
-try:
-    import numpy as np
-except ImportError:  # the facts fall back to "not measured"; nothing else needs numpy
-    np = None
 
 try:
     import orca
@@ -140,19 +136,20 @@ def parse_model(data: bytes) -> dict:
         body = om.group(2)
         obj = {"id": oid, "mesh": None, "components": []}
         if b"<vertex" in body:
+            # Plain lists, standard library only (Orca's plugin installer has no package index).
             verts = _VERT_FAST.findall(body)
             if verts:
-                V = np.array(verts, dtype="S40").astype(np.float64)
+                V = [(float(x), float(y), float(z)) for x, y, z in verts]
             else:  # attributes in another order: slower generic path
-                V = np.array([[float(_attr(t, k) or 0) for k in ("x", "y", "z")] for t in _VERT_TAG.findall(body)], dtype=np.float64)
+                V = [tuple(float(_attr(t, k) or 0) for k in ("x", "y", "z")) for t in _VERT_TAG.findall(body)]
             tris = _TRI_FAST.findall(body)
             painted, sup, paint = 0, 0, {}
             if tris:
-                T = np.array([(a, b, c) for a, b, c, _ in tris], dtype="S12").astype(np.int64)
+                T = [(int(a), int(b), int(c)) for a, b, c, _ in tris]
                 rests = (t[3] for t in tris)
             else:
                 tags = _TRI_TAG.findall(body)
-                T = np.array([[int(_attr(t, k) or 0) for k in ("v1", "v2", "v3")] for t in tags], dtype=np.int64)
+                T = [tuple(int(_attr(t, k) or 0) for k in ("v1", "v2", "v3")) for t in tags]
                 rests = tags
             for rest in rests:
                 if not rest or rest.strip() in (b"/", b""):
@@ -165,8 +162,8 @@ def parse_model(data: bytes) -> dict:
                     paint[pc] = paint.get(pc, 0) + 1
                 if _attr(rest, "paint_supports") or _attr(rest, "slic3rpe:custom_supports"):
                     sup += 1
-            if len(T):
-                obj["mesh"] = {"verts": V.reshape(-1, 3), "tris": T.reshape(-1, 3), "paint": paint, "painted": painted, "supPainted": sup}
+            if T and V:
+                obj["mesh"] = {"verts": V, "tris": T, "paint": paint, "painted": painted, "supPainted": sup}
         for c in _COMPONENT_RE.findall(body):
             obj["components"].append({
                 "objectid": _attr(c, "objectid"),
@@ -184,41 +181,64 @@ def parse_model(data: bytes) -> dict:
     return out
 
 
+_COS_STEEP = math.cos(math.radians(STEEP_DEG))
+_COS_FLAT = math.cos(math.radians(FLAT_DEG))
+
+
 def measure(mesh: dict, M) -> dict:
-    """Measure one mesh placed by a 3x4 transform. Vectorized port of mesh3mf.js measure()."""
+    """Measure one mesh placed by a 3x4 transform. Port of mesh3mf.js measure(), standard library only.
+
+    verts: [(x, y, z)], tris: [(v1, v2, v3)]. The transform is row-vector style,
+    p' = p @ R + t, with R the first nine numbers row-major and t the last three.
+    """
     V, T = mesh["verts"], mesh["tris"]
-    R = np.array(M[:9], dtype=np.float64).reshape(3, 3)
-    t = np.array(M[9:12], dtype=np.float64)
-    P = V @ R + t
-    mn, mx = P.min(axis=0), P.max(axis=0)
-    nv = len(P)
-    ok = (T < nv).all(axis=1)
-    T = T[ok]
-    A, B, C = P[T[:, 0]], P[T[:, 1]], P[T[:, 2]]
-    n = np.cross(B - A, C - A)
-    l = np.linalg.norm(n, axis=1)
-    good = l > 1e-9
-    A, B, C, n, l = A[good], B[good], C[good], n[good], l[good]
-    ar = l / 2
-    area = float(ar.sum())
-    vol = abs(float((A * n).sum() / 6))
-    dz = n[:, 2] / l
-    cos_steep, cos_flat = np.cos(np.radians(STEEP_DEG)), np.cos(np.radians(FLAT_DEG))
-    bed_z = mn[2] + BED_EPS
-    down = -dz
-    is_down = dz < 0
-    flat_mask = is_down & (down >= cos_flat)
-    on_bed = (A[:, 2] <= bed_z) & (B[:, 2] <= bed_z) & (C[:, 2] <= bed_z)
-    steep_mask = is_down & ~flat_mask & (down > cos_steep)
-    mild_mask = is_down & ~flat_mask & ~steep_mask
-    up_flat = (~is_down) & (dz >= cos_flat)
+    r00, r01, r02, r10, r11, r12, r20, r21, r22, tx, ty, tz = (float(v) for v in M[:12])
+    X = [x * r00 + y * r10 + z * r20 + tx for x, y, z in V]
+    Y = [x * r01 + y * r11 + z * r21 + ty for x, y, z in V]
+    Z = [x * r02 + y * r12 + z * r22 + tz for x, y, z in V]
+    mnx, mny, mnz = min(X), min(Y), min(Z)
+    mxx, mxy, mxz = max(X), max(Y), max(Z)
+    nv = len(V)
+    cos_steep, cos_flat = _COS_STEEP, _COS_FLAT
+    bed_z = mnz + BED_EPS
+    sqrt = math.sqrt
+    area = vol6 = steep = flat = flat_bed = mild = up_flat = 0.0
+    ntri = 0
+    for a, b, c in T:
+        if a >= nv or b >= nv or c >= nv or a < 0 or b < 0 or c < 0:
+            continue
+        ntri += 1
+        ax, ay, az = X[a], Y[a], Z[a]
+        ux, uy, uz = X[b] - ax, Y[b] - ay, Z[b] - az
+        vx, vy, vz = X[c] - ax, Y[c] - ay, Z[c] - az
+        nx = uy * vz - uz * vy
+        ny = uz * vx - ux * vz
+        nz = ux * vy - uy * vx
+        ln = sqrt(nx * nx + ny * ny + nz * nz)
+        if ln <= 1e-9:
+            continue
+        ar = ln / 2
+        area += ar
+        vol6 += ax * nx + ay * ny + az * nz
+        dz = nz / ln
+        if dz < 0:
+            if -dz >= cos_flat:
+                if az <= bed_z and Z[b] <= bed_z and Z[c] <= bed_z:
+                    flat_bed += ar
+                else:
+                    flat += ar
+            elif -dz > cos_steep:
+                steep += ar
+            else:
+                mild += ar
+        elif dz >= cos_flat:
+            up_flat += ar
     return {
-        "minx": float(mn[0]), "miny": float(mn[1]), "minz": float(mn[2]),
-        "maxx": float(mx[0]), "maxy": float(mx[1]), "maxz": float(mx[2]),
-        "area": area, "volume": vol,
-        "steep": float(ar[steep_mask].sum()), "flat": float(ar[flat_mask & ~on_bed].sum()),
-        "flatBed": float(ar[flat_mask & on_bed].sum()), "mild": float(ar[mild_mask].sum()),
-        "upFlat": float(ar[up_flat].sum()), "tris": int(len(T)),
+        "minx": mnx, "miny": mny, "minz": mnz,
+        "maxx": mxx, "maxy": mxy, "maxz": mxz,
+        "area": area, "volume": abs(vol6 / 6),
+        "steep": steep, "flat": flat, "flatBed": flat_bed, "mild": mild,
+        "upFlat": up_flat, "tris": ntri,
     }
 
 
@@ -255,8 +275,6 @@ def _pct(a, b):
 
 def facts_3mf(zf: zipfile.ZipFile, only=None, names=None, max_bytes=MAX_BYTES) -> dict:
     """What the meshes say about how the plate will print. only: set of root object ids (one plate)."""
-    if np is None:
-        return {"ok": False, "reason": "numpy is not installed for the plugin"}
     t0 = time.time()
     infos = {i.filename.lstrip("/"): i for i in zf.infolist()}
     lower = {k.lower(): k for k in infos}
