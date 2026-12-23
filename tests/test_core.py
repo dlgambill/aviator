@@ -5,6 +5,14 @@ import aviator as A
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get("AVIATOR_TESTDATA") or os.path.join(os.path.dirname(HERE), "testdata")
+
+
+def need(*names):
+    """Skip (visibly, with the missing file named) when a real sample project is not present."""
+    import pytest
+    missing = [n for n in names if not os.path.exists(os.path.join(DATA, n))]
+    if missing:
+        pytest.skip(f"real-file test: {', '.join(missing)} not in {DATA} (set AVIATOR_TESTDATA)")
 PS = {"enable_support": "0", "enable_prime_tower": "1", "layer_height": "0.2", "brim_type": "auto_brim",
       "sparse_infill_density": "15%", "sparse_infill_pattern": "grid", "nozzle_temperature": ["220", "220"],
       "filament_type": ["PLA", "PLA"], "filament_settings_id": ["Generic PLA", "Generic PLA"], "support_type": "tree(auto)"}
@@ -81,17 +89,14 @@ def test_parse_suggestion_tolerates_wrapping():
 
 
 def test_brief_on_real_files():
+    need("dumpling.3mf", "scorpion.3mf")
     for f in ("dumpling", "scorpion"):
         p = os.path.join(DATA, f + ".3mf")
-        if not os.path.exists(p):
-            continue
         g = A.gather(p, 0, f)
         assert g["facts"]["ok"] and g["thumb"]
         req = A.build_request(g, A.house_conf({}), A.flexi_for(g, [], f), "claude-sonnet-5-5")
         assert req["content"][0]["type"] == "image" and "GEOMETRY" in req["content"][1]["text"]
         assert len(req["content"][1]["text"]) < 12000           # a brief, never the mesh
-    if not os.path.exists(os.path.join(DATA, "scorpion.3mf")):
-        return
     g = A.gather(os.path.join(DATA, "scorpion.3mf"), 0, "scorpion")
     assert A.flexi_for(g, [], "scorpion")["flexi"]
 
@@ -196,9 +201,8 @@ def _fake_template(tmp_path):
 
 
 def test_convert_keeps_colors(tmp_path):
+    need("dumpling.3mf")
     src = os.path.join(DATA, "dumpling.3mf")
-    if not os.path.exists(src):
-        return
     tpl = _fake_template(tmp_path)
     out = str(tmp_path / A.converted_name("Generic Tool Changer"))
     assert out.endswith("Converted to Generic Tool Changer.3mf")
@@ -258,8 +262,7 @@ def _seven_color_source(tmp_path):
 def test_convert_keeps_every_color_past_the_heads(tmp_path):
     import re as _re  # noqa
     tpl = os.path.join(DATA, "u1-template-orca25.3mf")
-    if not os.path.exists(tpl) or not os.path.exists(os.path.join(DATA, "dumpling.3mf")):
-        return
+    need("u1-template-orca25.3mf", "dumpling.3mf")
     src, cols = _seven_color_source(tmp_path)
     out = str(tmp_path / "conv.3mf")
     rep = A.convert_project(src, tpl, out)

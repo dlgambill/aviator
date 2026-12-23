@@ -6,9 +6,13 @@
 The plugin's worker runs the same core steps (flight_measure, flight_answer, flight_result) on the
 copy Orca exports; here the copy is the user's own file, read and never written.
 """
+import json
 import os
+import tempfile
+import zipfile
 
 from . import config, core, slicers
+from . import presets as P
 
 
 class FlightError(RuntimeError):
@@ -19,30 +23,91 @@ def project_name(path):
     return os.path.splitext(os.path.basename(path))[0] or "Untitled project"
 
 
+OPEN_AND_SAVE = ("Open {model} in {slicer}, save it as a project (File > Save project as, a .3mf), "
+                 "and fly that project instead.")
+
+
+def preset_index(c, sl, presets):
+    """Where the presets and everything they build on can be found: the folders of the preset files
+    themselves, the chosen slicer's data folder (user presets and its system copy), and the
+    profiles it ships with."""
+    flavor = (sl or {}).get("flavor") or (c.get("slicer") or {}).get("flavor") or "orca"
+    roots = []
+    for ref in [presets.get("machine"), presets.get("process")] + list(presets.get("filaments") or []):
+        d = P.data_dir_of(ref) if ref and os.path.isfile(ref) else None
+        if d and d not in roots:
+            roots.append(d)
+    for d in P.data_dirs(slicers.FLAVORS.get(flavor, {}).get("data") or []):
+        if d not in roots:
+            roots.append(d)
+    roots += P.resource_dirs((sl or {}).get("path"))
+    return P.Index(roots)
+
+
 def prepare(path, c, cfg_path=None, presets=None, exe=None, on_status=None):
-    """The 3MF to analyze for path. A 3MF is used as it is; an STL / STEP / OBJ is turned into a
-    project with the slicer's command line and the configured presets first."""
+    """(the 3MF to analyze, notes) for path. A 3MF is used as it is. An STL / STEP / OBJ is turned
+    into a project with the slicer's command line, given complete copies of the configured presets.
+    If that slicer's command line crashes, another installed slicer may build the project, but only
+    when the project it writes kept every setting of those presets; otherwise the person is told
+    to save a project from their slicer."""
+    say = on_status or (lambda s: None)
     if not os.path.isfile(path):
         raise FlightError(f"{path} is not a file")
     ext = os.path.splitext(path)[1].lower()
     if ext == ".3mf":
-        return path
+        return path, {}
     if ext not in slicers.MODEL_EXTS:
         raise FlightError("Aviator reads 3MF projects, or STL, STEP and OBJ models through your slicer.")
+    model = os.path.basename(path)
     presets = presets or (c.get("presets") or {})
+    sl = {"path": exe, "flavor": slicers.flavor_of_path(exe) or "orca"} if exe else slicers.choose(c)
+    sl_label = slicers.FLAVORS.get((sl or {}).get("flavor") or "", {}).get("label") or "your slicer"
     if not presets.get("machine"):
         raise FlightError("To fly an STL or STEP file, Aviator needs your printer, process and filament presets "
-                          "(config set-presets), or open the model in your slicer, save it as a project and fly the .3mf.")
-    sl = {"path": exe} if exe else slicers.choose(c)
+                          "(config set-presets). Or: " + OPEN_AND_SAVE.format(model=model, slicer=sl_label))
     if not sl:
         raise FlightError("No slicer found. Set its path with: config set slicer \"<path to the program>\"")
-    if on_status:
-        on_status(f"Making a project from {os.path.basename(path)} with {os.path.basename(sl['path'])}")
-    out = os.path.join(config.work_dir(cfg_path), core.safe_name(project_name(path)) + ".3mf")
     try:
-        return slicers.import_model(sl["path"], path, out, presets)
-    except RuntimeError as e:
+        flat = P.flatten_set(presets, preset_index(c, sl, presets))
+    except P.PresetError as e:
         raise FlightError(str(e)) from None
+    work = config.work_dir(cfg_path)
+    out = os.path.join(work, core.safe_name(project_name(path)) + ".3mf")
+    with tempfile.TemporaryDirectory(prefix="aviator-presets-", dir=work) as pdir:
+        files = P.write_set(flat, pdir)
+        say(f"Making a project from {model} with {sl_label}")
+        try:
+            return slicers.import_model(sl["path"], path, out, files), {"flavor": sl.get("flavor"), "built_by": sl["path"]}
+        except slicers.ImportFailed as e:
+            if e.kind != "crash":
+                raise FlightError(str(e)) from None
+            first = e
+        # The chosen slicer's command line crashed. Another installed one may build the project from
+        # the same complete presets; it is kept only if nothing was lost on the way.
+        tried = []
+        for other in slicers.detect():
+            if other["path"] == sl["path"]:
+                continue
+            say(f"{sl_label}'s command line crashed; trying {other['label']}")
+            try:
+                slicers.import_model(other["path"], path, out, files)
+            except slicers.ImportFailed:
+                tried.append(other["label"])
+                continue
+            try:
+                with zipfile.ZipFile(out) as zf:
+                    ps = json.loads(zf.read(core._PS).decode("utf-8"))
+            except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+                ps = {}
+            missing, changed = P.lost_settings(flat, ps)
+            if ps and not missing and not changed:
+                return out, {"flavor": sl.get("flavor"), "built_by": other["path"],
+                             "note": f"{sl_label}'s command line crashed, so {other['label']} made the project from your presets."}
+            os.remove(out)
+            tried.append(f"{other['label']} (it would have dropped {len(missing) + len(changed)} of your settings)")
+    raise FlightError(f"{first} This is a fault in the slicer, not in your file."
+                      + (f" Also tried: {', '.join(tried)}." if tried else "")
+                      + " " + OPEN_AND_SAVE.format(model=model, slicer=sl_label))
 
 
 def analyze(path, c, plate=0, fresh=False, reuse_file=None, cfg_path=None, on_status=None, env=None):
@@ -50,7 +115,7 @@ def analyze(path, c, plate=0, fresh=False, reuse_file=None, cfg_path=None, on_st
     result (the settings sheet), repeat (a saved copy of this model, if any) and what apply needs."""
     say = on_status or (lambda s: None)
     env = os.environ if env is None else env
-    src = prepare(path, c, cfg_path, on_status=say)
+    src, made = prepare(path, c, cfg_path, on_status=say)
     name = project_name(path)
     say("Measuring the model")
     try:
@@ -82,7 +147,10 @@ def analyze(path, c, plate=0, fresh=False, reuse_file=None, cfg_path=None, on_st
         config.save_cache(ans["cache"], cfg_path)
     say("Checking the answer against your rules")
     res = core.flight_result(g, ans)
-    flavor = (c.get("slicer") or {}).get("flavor") or origin["flavor"] or "orca"
+    # A project made from a model is for the slicer chosen for it, whichever command line built it.
+    flavor = (c.get("slicer") or {}).get("flavor") or made.get("flavor") or origin["flavor"] or "orca"
+    if made.get("flavor"):
+        origin = {**origin, "flavor": made["flavor"]}
     kept, dropped = slicers.filter_rows([r for r in res["rows"] if r["status"] == "apply"], flavor, g["ps"])
     dropped_keys = {r["key"] for r in dropped}
     for r in res["rows"]:
@@ -91,7 +159,8 @@ def analyze(path, c, plate=0, fresh=False, reuse_file=None, cfg_path=None, on_st
     return {"path": path, "source": src, "name": name, "plate": plate, "ps": g["ps"], "fp": fp, "printer": printer,
             "origin": origin, "flavor": flavor, "repeat": repeat, "result": res, "suggestion": ans["suggestion"],
             "provider": ans["provider"], "source_kind": ans["meta"]["source"],
-            "from_file": (ans["meta"].get("library") or {}).get("file"), "lib": lib, "records": records}
+            "from_file": (ans["meta"].get("library") or {}).get("file"), "lib": lib, "records": records,
+            "made": made}
 
 
 def applicable(flight):
