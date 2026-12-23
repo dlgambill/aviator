@@ -6,7 +6,7 @@
 # name = "Aviator"
 # description = "Press Flight to measure the plate, ask Claude, Gemini or OpenAI which settings it needs, apply the ones you tick, and keep an optimized copy in your library."
 # author = "Conduit Lab"
-# version = "0.5.0"
+# version = "0.6.0"
 # ///
 """Aviator - an OrcaSlicer 2.5 plugin.
 
@@ -71,7 +71,7 @@ try:
 except ImportError:  # imported by the offline tests
     orca = None
 
-PLUGIN_VERSION = "0.5.0"
+PLUGIN_VERSION = "0.6.0"
 PROMPT_VERSION = "aviator 0.3"  # 0.3: printer and filament context from the active presets
 
 API_DEFAULT = "https://api.anthropic.com"
@@ -2536,6 +2536,86 @@ def build_request(g, rules, flexi, model, provider="anthropic"):
     return {"lines": lines, "text": text, "image": g["thumb"] or None, "content": content, "key": ckey, "system": model_system(rules, ctx)}
 
 
+# ---- The Flight pipeline, shared by the plugin and the companion (no orca calls) -------------
+# The plugin's worker and the companion both run these four steps in this order; each caller
+# only adds its own way of reporting progress and of getting the project copy.
+def flight_measure(copy_path, plate_index=0, name=None, live=None):
+    """Steps 1-2: read a project copy -> (gather() result, geometry fingerprint or None)."""
+    g = gather(copy_path, plate_index, name, live)
+    try:
+        fp = fingerprint_file(copy_path, plate_index)
+    except Exception:
+        fp = None
+    return g, fp
+
+
+def flight_printer(g, fallback=""):
+    """The printer preset the project is set up for (library copies are kept per printer)."""
+    return (as_list(g["ps"].get("printer_settings_id")) or [""])[0] or (fallback or "")
+
+
+def flight_answer(g, fp, c, records, printer, cache, key, force=False, reuse_file=None, on_ask=None):
+    """Steps 3-4: the settings sheet for this plate, from the library, the answer cache or the AI.
+
+    c: the settings dict (provider, keys, models, house, flexiDesigners); records: list_library();
+    cache: the saved answers (list); key: the provider's API key. reuse_file names a library copy
+    to take the answer from (the "Reuse its settings" button); otherwise a copy of this same
+    geometry for this same printer is reused unless force. on_ask(label) is called just before
+    the AI call. Returns {"error": message} or the answer with "cache" set to the new cache list
+    when it changed (None when it did not)."""
+    prov = provider_of(c.get("provider"))
+    model = model_for(c, prov)
+    rules = rules_for_config(c)
+    flexi = flexi_for(g, c.get("flexiDesigners") or [], g.get("name"))
+    req = build_request(g, rules, flexi, model, prov)
+    lib_hit = None
+    if reuse_file:
+        lib_hit = next((r for r in records or [] if r.get("file") == reuse_file), None)
+    elif not force and fp:
+        lib_hit = next((r for r in find_repeats(records, fp["fp"], printer)
+                        if (r.get("printer") or "") == (printer or "") and reuse_suggestion(r)), None)
+    lib_sug = reuse_suggestion(lib_hit) if lib_hit else None
+    cache = list(cache or [])
+    hit = None if force or lib_sug else next((r for r in cache if r.get("key") == req["key"]), None)
+    new_cache = None
+    if lib_sug:
+        sug = lib_sug
+        meta = {"model": lib_hit.get("model"), "cost": None, "cached": False, "source": "library",
+                "library": {"file": lib_hit["file"], "saved_at": lib_hit.get("saved_at")}}
+    elif hit:
+        sug, meta = hit["suggestion"], {"model": hit.get("model"), "cost": hit.get("cost"), "cached": True, "source": "cache"}
+    else:
+        if not key:
+            return {"error": f"Add your {PROVIDERS[prov]['label']} API key in Settings first."}
+        if on_ask:
+            on_ask(model_label(prov, model))
+        try:
+            r = ask_for_suggestion(prov, key, model, req)
+        except AIError as e:
+            return {"error": str(e)}
+        sug = r["suggestion"]
+        meta = {"model": r["model"], "cost": r["cost"], "cached": False, "source": "ai"}
+        new_cache = [x for x in cache if x.get("key") != req["key"]] + [{"key": req["key"], "at": time.time(), "suggestion": sug, **{k: meta[k] for k in ("model", "cost")}}]
+    return {"suggestion": sug, "meta": meta, "provider": prov, "rules": rules, "flexi": flexi, "request": req,
+            "library_hit": lib_hit, "cache": new_cache}
+
+
+def flight_result(g, ans):
+    """Step 5: the answer checked against the safety and house rules -> the settings sheet
+    (rows with status apply / same / blocked / advice, plus summary, warnings and costs)."""
+    sug, meta = ans["suggestion"], ans["meta"]
+    sp = g["facts"].get("support_paint", {}).get("painted_tris") if g["facts"].get("ok") else None
+    rows = plan_rows(g["ps"], sug["settings"], {"rules": ans["rules"], "flexi": ans["flexi"], "supportPaint": sp,
+                                               "structural": sug["structural"], "machine": g["machine"]})
+    res = {**sug, "rows": rows, "facts": g["facts"] if g["facts"].get("ok") else {"ok": False, "reason": g["facts"].get("reason")}, **meta,
+           "machine": machine_summary(g["machine"]),
+           # What was assumed shows first under Watch, so the person knows what to check.
+           "watch": ["Assumed: " + a for a in g["machine"]["assumed"]] + list(sug.get("watch") or [])}
+    res.pop("settings", None)
+    res.pop("source", None)
+    return res
+
+
 # =============================================================================
 # Geometry fingerprint (port of the idea in 3mf-explorer's lib/mesh.mjs)
 # =============================================================================
@@ -2840,6 +2920,80 @@ def reuse_suggestion(rec):
     return {"summary": str(s.get("summary") or ""), "settings": [x for x in s["settings"] if isinstance(x, dict)],
             "structural": {"is": bool(st.get("is")), "why": st.get("why")},
             "watch": [str(w) for w in (s.get("watch") or [])][:5], "orientation": s.get("orientation")}
+
+
+# ---- Settings embedded in a 3MF copy (the companion's Apply; no orca calls) ------------------
+# A slicer without a plugin system cannot take preset edits from outside, so the companion writes
+# the ticked rows into a copy of the project instead: Metadata/project_settings.config gets the
+# new values, and each key is listed in different_settings_to_system ([process, one entry per
+# filament, printer], ";"-joined keys) so the slicer opens the copy with those values shown as
+# edits to the presets, visible and revertible one by one. Every other member of the archive
+# (geometry, painting, thumbnails, plate data) is copied through unchanged.
+def embed_settings(ps, rows):
+    """ps with the 'apply' rows written in -> (new ps, applied [{key, from, to}]). ps is not changed.
+
+    A key the project stores as a list (per filament, or per nozzle variant in newer slicers) keeps
+    its length, every entry set to the new value; a row marked allSlots covers every filament the
+    project defines. plan_rows() has already checked each value, so nothing is re-judged here."""
+    out = json.loads(json.dumps(ps or {}))
+    n_fil = max(len(as_list(out.get("filament_settings_id"))), len([t for t in as_list(out.get("filament_type")) if t.strip()]), 1)
+    diff = [str(x) for x in as_list(out.get("different_settings_to_system"))]
+    if len(diff) < 2:  # none yet: [process, filament 1..n, printer]; otherwise keep the slicer's own layout
+        diff = [""] * (n_fil + 2)
+
+    def mark(i, k):
+        keys = {x for x in diff[i].split(";") if x}
+        keys.add(k)
+        diff[i] = ";".join(sorted(keys))
+    applied = []
+    for r in rows or []:
+        if r.get("status", "apply") != "apply" or not r.get("key") or r.get("set") is None:
+            continue
+        k, v = r["key"], str(r["set"])
+        cur = out.get(k)
+        before = ";".join(str(x) for x in cur) if isinstance(cur, list) else (None if cur is None else str(cur))
+        is_fil = bool(r.get("filament"))
+        if isinstance(cur, list) or is_fil:
+            n = len(cur) if isinstance(cur, list) and cur else n_fil
+            if is_fil and r.get("allSlots"):
+                n = max(n, n_fil)
+            out[k] = [v] * n
+        else:
+            out[k] = v
+        if is_fil:
+            for i in range(1, len(diff) - 1):
+                mark(i, k)
+        else:
+            mark(0, k)
+        applied.append({"key": k, "from": before, "to": v})
+    if applied:
+        out["different_settings_to_system"] = diff
+    return out, applied
+
+
+def write_settings_3mf(src_path, out_path, ps):
+    """Write a copy of the project at src_path to out_path with ps as its project settings.
+    Only Metadata/project_settings.config changes; out_path is written whole and then moved into
+    place, so a reader never sees half a file. src_path itself is never written."""
+    if os.path.normcase(os.path.abspath(src_path)) == os.path.normcase(os.path.abspath(out_path)):
+        raise ValueError("the optimized copy cannot replace the file it is made from")
+    tmp = out_path + ".tmp"
+    wrote = False
+    try:
+        with zipfile.ZipFile(src_path) as src, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as dst:
+            for info in src.infolist():
+                if info.filename.lstrip("/") == _PS:
+                    dst.writestr(info, json.dumps(ps, indent=4, ensure_ascii=False).encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+                    wrote = True
+                else:
+                    dst.writestr(info, src.read(info), compress_type=info.compress_type)
+            if not wrote:
+                dst.writestr(_PS, json.dumps(ps, indent=4, ensure_ascii=False).encode("utf-8"))
+        os.replace(tmp, out_path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return out_path
 
 
 # =============================================================================
@@ -3715,71 +3869,34 @@ if orca is not None:
             c = self._cfg()
             prov = self._provider(c)
             key, _ = self._key(c, prov)
-            model = self._model(c, prov)
-            rules = rules_for_config(c)
             st.update(stage="measure", status="Measuring the model")
             self._push()
-            g = gather(msg["copy"], msg.get("plate_index") or 0, msg.get("name"), msg.get("live"))
+            g, fp = flight_measure(msg["copy"], msg.get("plate_index") or 0, msg.get("name"), msg.get("live"))
             st["project"] = {"name": msg.get("name"), "plate": g["plate"]["n"], "of": g["plate"]["of"]}
             st["ps"] = g["ps"]
-            try:
-                fp = fingerprint_file(msg["copy"], msg.get("plate_index") or 0)
-            except Exception:
-                fp = None
             st.update(fp=fp, stage="library", status="Checking your library")
             self._push()
             self._refresh_library(push=False)
-            printer = (as_list(g["ps"].get("printer_settings_id")) or [""])[0] or self._active_printer_name()
+            printer = flight_printer(g, self._active_printer_name())
             st["repeat"] = self._repeat_view(fp, printer, msg.get("path"))
-            flexi = flexi_for(g, c.get("flexiDesigners") or [], msg.get("name"))
-            req = build_request(g, rules, flexi, model, prov)
-            # A model already in the library reuses its saved answer (no AI call) unless the user asked
-            # for a fresh one; Reuse names the saved copy to take it from.
-            lib_hit = None
-            if msg.get("reuse"):
-                lib_hit = self._record_by_file(msg["reuse"])
-            elif not msg.get("force") and fp:
-                lib_hit = next((r for r in find_repeats(self._records, fp["fp"], printer)
-                                if (r.get("printer") or "") == (printer or "") and reuse_suggestion(r)), None)
-            lib_sug = reuse_suggestion(lib_hit) if lib_hit else None
-            cache = self._load_cache()
-            hit = None if msg.get("force") or lib_sug else next((r for r in cache if r.get("key") == req["key"]), None)
-            if lib_sug:
-                sug = lib_sug
-                meta = {"model": lib_hit.get("model"), "cost": None, "cached": False, "source": "library",
-                        "library": {"file": lib_hit["file"], "saved_at": lib_hit.get("saved_at")}}
-            elif hit:
-                sug, meta = hit["suggestion"], {"model": hit.get("model"), "cost": hit.get("cost"), "cached": True, "source": "cache"}
-            else:
-                if not key:
-                    st.update(busy=False, status="", error=f"Add your {PROVIDERS[prov]['label']} API key in Settings first.")
-                    self._push()
-                    return
-                st.update(stage="ask", status="Asking " + model_label(prov, model))
+
+            def asking(label):
+                st.update(stage="ask", status="Asking " + label)
                 self._push()
-                try:
-                    r = ask_for_suggestion(prov, key, model, req)
-                except AIError as e:
-                    st.update(busy=False, status="", error=str(e))
-                    self._push()
-                    return
-                sug = r["suggestion"]
-                meta = {"model": r["model"], "cost": r["cost"], "cached": False, "source": "ai"}
-                cache = [x for x in cache if x.get("key") != req["key"]] + [{"key": req["key"], "at": time.time(), "suggestion": sug, **{k: meta[k] for k in ("model", "cost")}}]
-                self._save_cache(cache)
+            ans = flight_answer(g, fp, c, self._records, printer, self._load_cache(), key,
+                                force=bool(msg.get("force")), reuse_file=msg.get("reuse"), on_ask=asking)
+            if "error" in ans:
+                st.update(busy=False, status="", error=ans["error"])
+                self._push()
+                return
+            if ans["cache"] is not None:
+                self._save_cache(ans["cache"])
             st.update(stage="rules", status="Checking the answer against your rules")
             self._push()
-            self._flight = {"suggestion": sug, "provider": prov, "name": msg.get("name"), "original": msg.get("path") or None,
+            meta = ans["meta"]
+            self._flight = {"suggestion": ans["suggestion"], "provider": prov, "name": msg.get("name"), "original": msg.get("path") or None,
                             "fp": fp, "source": meta["source"], "from_file": (meta.get("library") or {}).get("file")}
-            sp = g["facts"].get("support_paint", {}).get("painted_tris") if g["facts"].get("ok") else None
-            rows = plan_rows(g["ps"], sug["settings"], {"rules": rules, "flexi": flexi, "supportPaint": sp, "structural": sug["structural"],
-                                                       "machine": g["machine"]})
-            st["result"] = {**sug, "rows": rows, "facts": g["facts"] if g["facts"].get("ok") else {"ok": False, "reason": g["facts"].get("reason")}, **meta,
-                            "machine": machine_summary(g["machine"]),
-                            # What was assumed shows first under Watch, so the person knows what to check.
-                            "watch": ["Assumed: " + a for a in g["machine"]["assumed"]] + list(sug.get("watch") or [])}
-            st["result"].pop("settings", None)
-            st["result"].pop("source", None)
+            st["result"] = flight_result(g, ans)
             st.update(busy=False, error=None, status="", stage=None, saved=None)
             self._push(fresh=True)
 
