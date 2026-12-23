@@ -4,7 +4,7 @@
 #
 # [tool.orcaslicer.plugin]
 # name = "AI Settings Advisor"
-# description = "Measures the plate you are about to slice, asks Claude which settings it needs, and applies the ones you tick to your presets."
+# description = "Measures the plate you are about to slice, asks Claude, Gemini or OpenAI which settings it needs, and applies the ones you tick to your presets."
 # author = "Conduit Lab"
 # version = "0.3.1"
 # ///
@@ -20,7 +20,8 @@ and the house rules in tuning.js) that runs inside the slicer instead of the Hub
      painted supports, solid volume. The plate render Orca saves in the copy is
      sent too, so the model can see the shape.
   3. That brief, plus the settings Orca would slice with right now and the
-     filament in each slot, goes to Claude with your own API key. Nothing is
+     filament in each slot, goes to the chosen AI (Claude, Gemini or OpenAI)
+     with your own API key. Nothing is
      sent until you press the button, and never the mesh itself.
   4. The answer comes back as a settings sheet. House rules (infill, minimum
      layer height, flexi supports, painted supports, prime tower) are enforced
@@ -45,8 +46,10 @@ import math
 import os
 import queue
 import re
+import socket
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -60,19 +63,56 @@ PROMPT_VERSION = "advisor-plugin 0.2"
 
 API_DEFAULT = "https://api.anthropic.com"
 API_VERSION = "2023-06-01"
-TIMEOUT_S = 90
+TIMEOUT_S = 150
 CACHE_MAX = 60
+MAX_OUTPUT_TOKENS = 16000  # room for the model's own reasoning; only what is used is billed
 
-# Model menu. Prices are USD per million tokens (input, output); only used for
-# the cost line, shown as an estimate. Same menu as the Hub.
-MODELS = {
-    "claude-sonnet-5-5": {"label": "Claude Sonnet 5.5 (recommended)", "in": 2, "out": 10},
-    "claude-sonnet-5": {"label": "Claude Sonnet 5", "in": 2, "out": 10},
-    "claude-haiku-4-5": {"label": "Claude Haiku 4.5 (cheapest)", "in": 1, "out": 5},
-    "claude-opus-5": {"label": "Claude Opus 5 (most thorough)", "in": 5, "out": 25},
+# Provider menus. Prices are USD per million tokens (input, output); only used for
+# the cost line, shown as an estimate. None = no estimate shown.
+PROVIDERS = {
+    "anthropic": {
+        "label": "Claude (Anthropic)", "short": "Anthropic", "host": "https://api.anthropic.com",
+        "env": ("ANTHROPIC_API_KEY",), "placeholder": "sk-ant-...",
+        "default": "claude-sonnet-5-5",
+        "models": {
+            "claude-sonnet-5-5": {"label": "Claude Sonnet 5.5 (recommended)", "in": 2, "out": 10},
+            "claude-sonnet-5-6": {"label": "Claude Sonnet 5.6", "in": 2, "out": 10},
+            "claude-haiku-5-5": {"label": "Claude Haiku 5.5 (cheapest)", "in": 0.1, "out": 0.5},
+            "claude-opus-5-6": {"label": "Claude Opus 5.6 (most thorough)", "in": 4, "out": 20},
+        },
+    },
+    "gemini": {
+        "label": "Gemini (Google)", "short": "Gemini", "host": "https://generativelanguage.googleapis.com",
+        "env": ("GEMINI_API_KEY", "GOOGLE_API_KEY"), "placeholder": "AIza...",
+        "default": "gemini-3.8-flash",
+        "models": {
+            "gemini-3.8-flash": {"label": "Gemini 3.8 Flash (recommended)", "in": None, "out": None},
+            "gemini-3.5-flash-lite": {"label": "Gemini 3.5 Flash-Lite (cheapest)", "in": None, "out": None},
+            "gemini-4-argon": {"label": "Gemini 4 Argon (most thorough)", "in": None, "out": None},
+        },
+    },
+    "openai": {
+        "label": "OpenAI", "short": "OpenAI", "host": "https://api.openai.com",
+        "env": ("OPENAI_API_KEY",), "placeholder": "sk-...",
+        "default": "gpt-6.2-sol",
+        "models": {
+            "gpt-6.2-sol": {"label": "GPT-6.2 Sol (recommended)", "in": 2, "out": 10},
+            "gpt-6.1-terra": {"label": "GPT-6.1 Terra (faster)", "in": 1, "out": 5},
+            "gpt-6-luna": {"label": "GPT-6 Luna (cheapest)", "in": 0.1, "out": 0.5},
+            "gpt-6.3-astra": {"label": "GPT-6.3 Astra (most thorough)", "in": 8, "out": 40},
+        },
+    },
 }
-MODEL_DEFAULT = "claude-sonnet-5-5"
+PROVIDER_DEFAULT = "anthropic"
+MODELS = PROVIDERS["anthropic"]["models"]   # kept for older callers
+MODEL_DEFAULT = PROVIDERS["anthropic"]["default"]
 KEY_RE = re.compile(r"^sk-ant-[A-Za-z0-9_-]{20,}$")
+KEY_RES = {
+    "anthropic": KEY_RE,
+    "openai": re.compile(r"^sk-[A-Za-z0-9_-]{20,}$"),
+    "gemini": re.compile(r"^[A-Za-z0-9_.-]{20,}$"),   # Google keys are usually AIza..., but do not insist
+}
+MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,99}$")
 
 
 # =============================================================================
@@ -961,44 +1001,396 @@ def parse_suggestion(text):
     return out if (out["settings"] or out["summary"]) else None
 
 
-def estimate_cost(model, usage):
-    p = MODELS.get(model)
-    if not p or not usage:
+# The JSON shape every provider is held to. All three accept this subset of JSON
+# Schema for structured output: every object closed, every property required,
+# null allowed through a type list, no numeric or length limits.
+_NULLABLE_STR = {"type": ["string", "null"]}
+RESPONSE_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["summary", "settings", "structural", "watch", "orientation"],
+    "properties": {
+        "summary": {"type": "string"},
+        "settings": {"type": "array", "items": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["key", "label", "value", "set", "from", "why"],
+            "properties": {"key": {"type": "string"}, "label": {"type": "string"}, "value": {"type": "string"},
+                           "set": _NULLABLE_STR, "from": _NULLABLE_STR, "why": {"type": "string"}},
+        }},
+        "structural": {"type": "object", "additionalProperties": False, "required": ["is", "why"],
+                       "properties": {"is": {"type": "boolean"}, "why": _NULLABLE_STR}},
+        "watch": {"type": "array", "items": {"type": "string"}},
+        "orientation": _NULLABLE_STR,
+    },
+}
+
+
+def provider_of(name):
+    return name if name in PROVIDERS else PROVIDER_DEFAULT
+
+
+def model_info(provider, model):
+    return PROVIDERS[provider_of(provider)]["models"].get(model)
+
+
+def model_label(provider, model):
+    m = model_info(provider, model)
+    return m["label"].split(" (")[0] if m else model
+
+
+def estimate_cost(model, usage, provider="anthropic"):
+    p = model_info(provider, model)
+    if not p or not usage or p.get("in") is None or p.get("out") is None:
         return None
     return round(((usage.get("input_tokens") or 0) * p["in"] + (usage.get("output_tokens") or 0) * p["out"]) / 1e6, 4)
 
 
-def ask_claude(key, model, content, max_tokens, system, url=API_DEFAULT):
-    """Plain Messages API call (no SDK). Raises RuntimeError with a readable message."""
-    body = json.dumps({"model": model, "max_tokens": max_tokens, "system": system,
-                       "messages": [{"role": "user", "content": content}]}).encode("utf-8")
-    req = urllib.request.Request(url.rstrip("/") + "/v1/messages", data=body, method="POST", headers={
-        "content-type": "application/json", "x-api-key": key, "anthropic-version": API_VERSION})
+class AIError(RuntimeError):
+    """A provider call that failed, with a message a person can act on.
+
+    kind: auth, rate, quota, timeout, model, blocked, network, busy, refused, malformed, schema, other.
+    """
+
+    def __init__(self, kind, message):
+        super().__init__(message)
+        self.kind = kind
+
+
+def _host_name(provider):
+    return PROVIDERS[provider_of(provider)]["host"].split("://", 1)[-1]
+
+
+def _error_message(raw):
+    """Pull the human part out of an error body from any of the three APIs."""
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
-            j = json.loads(r.read().decode("utf-8"))
+        j = json.loads(raw)
+    except ValueError:
+        return (raw or "").strip()[:300]
+    e = j.get("error") if isinstance(j, dict) else None
+    if isinstance(e, dict):
+        return str(e.get("message") or e.get("status") or e.get("type") or "").strip()
+    if isinstance(j, list) and j and isinstance(j[0], dict):          # Gemini sometimes wraps it in a list
+        return _error_message(json.dumps(j[0]))
+    return str(e or "").strip()
+
+
+def _error_code(raw):
+    try:
+        e = json.loads(raw).get("error")
+        return str(e.get("code") or e.get("type") or e.get("status") or "") if isinstance(e, dict) else ""
+    except (ValueError, AttributeError):
+        return ""
+
+
+def _http_error(provider, model, code, raw):
+    who = PROVIDERS[provider_of(provider)]["short"]
+    msg = _error_message(raw) or f"HTTP {code}"
+    low, ecode = msg.lower(), _error_code(raw).lower()
+    if code in (401, 403) or "api key not valid" in low or "api_key_invalid" in low or "invalid api key" in low or "incorrect api key" in low:
+        return AIError("auth", f"{who} rejected the API key ({code}). Check it in Settings. ({msg})")
+    if code == 429 and ("quota" in low or "billing" in low or "credit" in low or "insufficient_quota" in ecode):
+        return AIError("quota", f"{who} says this account is out of quota or credit (429). Check billing with {who}. ({msg})")
+    if code == 429:
+        return AIError("rate", f"Rate limited by {who} (429). Wait a minute and try again.")
+    if code in (408, 504):
+        return AIError("timeout", f"{who} timed out ({code}). Try again.")
+    if code in (500, 502, 503, 529):
+        return AIError("busy", f"{who} is busy or having trouble ({code}). Try again in a minute.")
+    if code == 404 or (code == 400 and "model" in low and ("not found" in low or "not supported" in low or "invalid" in low or "does not exist" in low or "unknown" in low)):
+        return AIError("model", f'{who} did not accept the model "{model}": {msg}')
+    if code == 400 and any(w in low for w in ("schema", "response_format", "output_config", "responsejsonschema", "json_schema", "text.format")):
+        return AIError("schema", f"{who} refused the answer format: {msg}")
+    if code == 400 and ("credit balance" in low or "billing" in low):
+        return AIError("quota", f"{who} says this account is out of credit. Check billing with {who}. ({msg})")
+    return AIError("other", f"{who} answered {code}: {msg}")
+
+
+def _post_json(provider, model, url, headers, body, timeout=None):
+    """POST JSON with the standard library and return the decoded answer, or raise AIError."""
+    who = PROVIDERS[provider_of(provider)]["short"]
+    timeout = timeout or TIMEOUT_S
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST",
+                                 headers=dict({"content-type": "application/json"}, **headers))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         try:
-            msg = json.loads(e.read().decode("utf-8")).get("error", {}).get("message") or f"HTTP {e.code}"
+            raw = e.read().decode("utf-8", "replace")
         except Exception:
-            msg = f"HTTP {e.code}"
-        if e.code == 401:
-            raise RuntimeError("Anthropic rejected the key (401). Check it in Settings.") from None
-        if e.code == 429:
-            raise RuntimeError("Rate limited by Anthropic (429). Wait a moment and try again.") from None
-        if e.code == 400 and "model" in msg.lower():
-            raise RuntimeError(f'Anthropic did not accept the model "{model}": {msg}') from None
-        raise RuntimeError(f"Anthropic answered {e.code}: {msg}") from None
+            raw = ""
+        raise _http_error(provider, model, e.code, raw) from None
     except PermissionError:
-        raise RuntimeError("Orca blocked the request to api.anthropic.com. Allow it when Orca asks, or re-enable the plugin to see the prompt again.") from None
+        host = _host_name(provider)
+        raise AIError("blocked", f"Orca has not allowed the plugin to reach {host} yet. If Orca is asking, allow it, then try again. "
+                                 "Otherwise re-enable the plugin to see the prompt again.") from None
+    except (TimeoutError, socket.timeout):
+        raise AIError("timeout", f"{who} did not answer within {timeout} s. Try again, or pick a faster model.") from None
     except urllib.error.URLError as e:
-        raise RuntimeError(f"Could not reach Anthropic: {e.reason}") from None
-    except TimeoutError:
-        raise RuntimeError(f"Anthropic did not answer within {TIMEOUT_S} s") from None
-    text = "\n".join(c.get("text", "") for c in j.get("content", []) if c.get("type") == "text").strip()
-    if not text:
-        raise RuntimeError(f"Anthropic answered with no text (stop_reason {j.get('stop_reason')})")
-    return {"text": text, "usage": j.get("usage"), "model": j.get("model") or model}
+        if isinstance(e.reason, (TimeoutError, socket.timeout)):
+            raise AIError("timeout", f"{who} did not answer within {timeout} s. Try again, or pick a faster model.") from None
+        if isinstance(e.reason, PermissionError):
+            host = _host_name(provider)
+            raise AIError("blocked", f"Orca has not allowed the plugin to reach {host} yet. If Orca is asking, allow it, then try again.") from None
+        raise AIError("network", f"Could not reach {who}: {e.reason}") from None
+    except OSError as e:
+        raise AIError("network", f"Could not reach {who}: {e}") from None
+    try:
+        j = json.loads(raw)
+    except ValueError:
+        raise AIError("malformed", f"{who} sent an answer that is not JSON. Try again.") from None
+    if not isinstance(j, dict):
+        raise AIError("malformed", f"{who} sent an answer in an unexpected shape. Try again.")
+    return j
+
+
+# ---- the three providers: same inputs, same output ------------------------------------------
+# Each takes (key, model, system, text, image_b64 or None, schema or None, max_tokens, base)
+# and returns {"text", "usage": {"input_tokens", "output_tokens"}, "model"}.
+
+def _ask_anthropic(key, model, system, text, image, schema, max_tokens, base):
+    content = []
+    if image:
+        content.append({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": image}})
+    content.append({"type": "text", "text": text})
+    body = {"model": model, "max_tokens": max_tokens, "system": system, "messages": [{"role": "user", "content": content}]}
+    if schema:
+        body["output_config"] = {"format": {"type": "json_schema", "schema": schema}}
+    j = _post_json("anthropic", model, base.rstrip("/") + "/v1/messages",
+                   {"x-api-key": key, "anthropic-version": API_VERSION}, body)
+    stop = j.get("stop_reason")
+    if stop == "refusal":
+        raise AIError("refused", "Claude declined to answer this one. Try again, or try another model.")
+    if stop == "schema_enforcement_failed":
+        raise AIError("malformed", "Claude's answer did not fit the settings sheet. Press Ask again.")
+    out = "\n".join(c.get("text", "") for c in j.get("content", []) or [] if isinstance(c, dict) and c.get("type") == "text").strip()
+    if not out:
+        raise AIError("malformed", f"Claude answered with no text (stop_reason {stop}). Press Ask again.")
+    u = j.get("usage") or {}
+    return {"text": out, "usage": {"input_tokens": u.get("input_tokens") or 0, "output_tokens": u.get("output_tokens") or 0},
+            "model": j.get("model") or model}
+
+
+GEMINI_BLOCKED = {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT"}
+
+
+def _ask_gemini(key, model, system, text, image, schema, max_tokens, base):
+    m = model[len("models/"):] if model.startswith("models/") else model
+    parts = []
+    if image:
+        parts.append({"inlineData": {"mimeType": "image/png", "data": image}})
+    parts.append({"text": text})
+    gen = {"maxOutputTokens": max_tokens}
+    if schema:
+        gen.update(responseMimeType="application/json", responseJsonSchema=schema)
+    body = {"systemInstruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": parts}], "generationConfig": gen}
+    url = base.rstrip("/") + "/v1beta/models/" + urllib.parse.quote(m, safe="-._") + ":generateContent"
+    j = _post_json("gemini", model, url, {"x-goog-api-key": key}, body)
+    block = (j.get("promptFeedback") or {}).get("blockReason")
+    if block:
+        raise AIError("refused", f"Gemini declined to answer this one ({block}). Try again, or try another model.")
+    cands = j.get("candidates") or []
+    c0 = cands[0] if cands and isinstance(cands[0], dict) else {}
+    finish = c0.get("finishReason")
+    if finish in GEMINI_BLOCKED:
+        raise AIError("refused", f"Gemini declined to answer this one ({finish}). Try again, or try another model.")
+    ps = ((c0.get("content") or {}).get("parts")) or []
+    out = "".join(p.get("text", "") for p in ps if isinstance(p, dict) and not p.get("thought")).strip()
+    if not out:
+        raise AIError("malformed", f"Gemini answered with no text (finishReason {finish}). Press Ask again.")
+    u = j.get("usageMetadata") or {}
+    return {"text": out, "usage": {"input_tokens": u.get("promptTokenCount") or 0,
+                                   "output_tokens": (u.get("candidatesTokenCount") or 0) + (u.get("thoughtsTokenCount") or 0)},
+            "model": j.get("modelVersion") or m}
+
+
+def _ask_openai(key, model, system, text, image, schema, max_tokens, base):
+    content = []
+    if image:
+        content.append({"type": "input_image", "image_url": "data:image/png;base64," + image})
+    content.append({"type": "input_text", "text": text})
+    body = {"model": model, "instructions": system, "input": [{"role": "user", "content": content}],
+            "max_output_tokens": max_tokens, "store": False}
+    if schema:
+        body["text"] = {"format": {"type": "json_schema", "name": "settings_sheet", "schema": schema, "strict": True}}
+    j = _post_json("openai", model, base.rstrip("/") + "/v1/responses", {"authorization": "Bearer " + key}, body)
+    if j.get("error"):
+        raise AIError("other", "OpenAI reported an error: " + (_error_message(json.dumps(j)) or "unknown"))
+    texts, refusal = [], None
+    for item in j.get("output") or []:
+        if not isinstance(item, dict) or item.get("type") != "message":
+            continue
+        for c in item.get("content") or []:
+            if isinstance(c, dict) and c.get("type") == "output_text":
+                texts.append(c.get("text") or "")
+            elif isinstance(c, dict) and c.get("type") == "refusal":
+                refusal = c.get("refusal") or "no reason given"
+    out = "".join(texts).strip()
+    if refusal and not out:
+        raise AIError("refused", f"OpenAI declined to answer this one ({refusal}). Try again, or try another model.")
+    if not out:
+        why = (j.get("incomplete_details") or {}).get("reason") or j.get("status")
+        raise AIError("malformed", f"OpenAI answered with no text ({why}). Press Ask again.")
+    u = j.get("usage") or {}
+    return {"text": out, "usage": {"input_tokens": u.get("input_tokens") or 0, "output_tokens": u.get("output_tokens") or 0},
+            "model": j.get("model") or model}
+
+
+_ASK = {"anthropic": _ask_anthropic, "gemini": _ask_gemini, "openai": _ask_openai}
+
+
+def ask_ai(provider, key, model, system, text, image=None, schema=None, max_tokens=MAX_OUTPUT_TOKENS, base=None):
+    """One call to the chosen provider. Raises AIError with a readable message.
+
+    If the provider refuses the structured-output schema itself (an older model, an account
+    without the feature), asks once more without it: the prompt still demands the same JSON
+    and parse_suggestion still checks it.
+    """
+    provider = provider_of(provider)
+    base = base or PROVIDERS[provider]["host"]
+    try:
+        r = _ASK[provider](key, model, system, text, image, schema, max_tokens, base)
+    except AIError as e:
+        if e.kind != "schema" or not schema:
+            raise
+        r = _ASK[provider](key, model, system, text, image, None, max_tokens, base)
+    r["provider"] = provider
+    return r
+
+
+def ask_for_suggestion(provider, key, model, req, base=None):
+    """Brief in, parsed settings sheet out - the same shape whichever provider answered."""
+    r = ask_ai(provider, key, model, req["system"], req["text"], req.get("image"), RESPONSE_SCHEMA, base=base)
+    sug = parse_suggestion(r["text"])
+    if not sug:
+        who = PROVIDERS[provider_of(provider)]["short"]
+        raise AIError("malformed", f"{who} did not answer with a settings sheet. Press Ask again.")
+    return {"suggestion": sug, "model": r["model"], "usage": r["usage"], "provider": r["provider"],
+            "cost": estimate_cost(model, r["usage"], provider)}
+
+
+# ---- provider settings in the capability config (pure: testable offline) ------------------
+# Layout: {"provider": "gemini", "keys": {"anthropic": "...", "gemini": "..."}, "models": {...}}.
+# 0.3.x saved one Anthropic key and model as "api_key" / "model"; both are still read and
+# move under "keys" / "models" the next time settings are saved.
+
+def _saved_key(c, provider):
+    k = str((c.get("keys") or {}).get(provider) or "") if isinstance(c.get("keys"), dict) else ""
+    if not k and provider == "anthropic":
+        k = str(c.get("api_key") or "")
+    return k
+
+
+def key_for(c, provider, env=None):
+    """(key, "saved" | "env" | None) for one provider."""
+    provider = provider_of(provider)
+    k = _saved_key(c, provider)
+    if k:
+        return k, "saved"
+    for name in PROVIDERS[provider]["env"]:
+        k = (env if env is not None else os.environ).get(name, "")
+        if k:
+            return k, "env"
+    return "", None
+
+
+def model_for(c, provider):
+    provider = provider_of(provider)
+    m = (c.get("models") or {}).get(provider) if isinstance(c.get("models"), dict) else None
+    if not m and provider == "anthropic":
+        m = c.get("model")
+    m = str(m or "").strip()
+    return m if m and MODEL_RE.match(m) else PROVIDERS[provider]["default"]
+
+
+def provider_views(c, env=None):
+    out = []
+    for pid, p in PROVIDERS.items():
+        k, src = key_for(c, pid, env)
+        m = model_for(c, pid)
+        out.append({"id": pid, "label": p["label"], "placeholder": p["placeholder"], "host": _host_name(pid),
+                    "env": p["env"][0], "key_set": bool(k), "key_tail": k[-4:] if k else None, "key_source": src,
+                    "model": m, "custom": m not in p["models"],
+                    "models": [{"id": i, "label": x["label"]} for i, x in p["models"].items()]})
+    return out
+
+
+def _migrate_ai_config(c):
+    keys = c.get("keys") if isinstance(c.get("keys"), dict) else {}
+    models = c.get("models") if isinstance(c.get("models"), dict) else {}
+    if c.get("api_key") and not keys.get("anthropic"):
+        keys["anthropic"] = str(c["api_key"])
+    if c.get("model") and not models.get("anthropic"):
+        models["anthropic"] = str(c["model"])
+    c.pop("api_key", None)
+    c.pop("model", None)
+    c["keys"], c["models"] = keys, models
+
+
+def apply_ai_settings(c, msg):
+    """Fold the Settings form's provider, key and model into config c. Returns an error or None."""
+    prov = msg.get("provider") if msg.get("provider") in PROVIDERS else provider_of(c.get("provider"))
+    k = str(msg.get("key") or "").strip()
+    if k and not KEY_RES[prov].match(k):
+        p = PROVIDERS[prov]
+        return f"That does not look like a {p['label']} API key" + (f" (they start with {p['placeholder'].rstrip('.')})." if prov != "gemini" else ".")
+    m = str(msg.get("model") or "").strip()
+    if m and not MODEL_RE.match(m):
+        return "That model name has characters a model name never has. Use the name from the provider's model list, like " + PROVIDERS[prov]["default"] + "."
+    _migrate_ai_config(c)
+    c["provider"] = prov
+    if k:
+        c["keys"][prov] = k
+    if m:
+        c["models"][prov] = m
+    return None
+
+
+def clear_key(c, provider):
+    provider = provider_of(provider)
+    if isinstance(c.get("keys"), dict):
+        c["keys"].pop(provider, None)
+    if provider == "anthropic":
+        c.pop("api_key", None)
+
+
+def _find_provider(node, depth=0):
+    if depth > 6:
+        return None
+    if isinstance(node, str) and node[:1] == "{":
+        try:
+            node = json.loads(node)
+        except ValueError:
+            return None
+    if isinstance(node, dict):
+        if node.get("provider") in PROVIDERS and ("house" in node or "keys" in node):
+            return node["provider"]
+        for v in node.values():
+            hit = _find_provider(v, depth + 1)
+            if hit:
+                return hit
+    elif isinstance(node, list):
+        for v in node:
+            hit = _find_provider(v, depth + 1)
+            if hit:
+                return hit
+    return None
+
+
+def saved_provider(plugin_file):
+    """The provider saved in Settings, read at load time so Orca asks for that host only.
+
+    Capability config is not reachable from register_capabilities(), so this reads Orca's
+    orca_plugins/config.json next to the installed plugin folder. Anything unexpected falls back to
+    the default; a provider switched later is covered by Orca's runtime prompt on the first call.
+    """
+    try:
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(plugin_file))), "config.json")
+        with open(path, "r", encoding="utf-8") as f:
+            return _find_provider(json.load(f)) or PROVIDER_DEFAULT
+    except Exception:
+        return PROVIDER_DEFAULT
 
 
 # =============================================================================
@@ -1320,16 +1712,22 @@ def flexi_for(g, designers, project_name):
     return is_flexi(texts, md.get("Designer") or "", designers)
 
 
-def build_request(g, rules, flexi, model):
+def build_request(g, rules, flexi, model, provider="anthropic"):
+    """The provider-neutral request: system prompt, text brief, optional plate image (base64 PNG).
+    "content" is the same brief as Anthropic content blocks, kept for older callers."""
     lines = model_brief_lines(g["name"], g["facts"], g["objects"], g["ps"], g["plate"], flexi)
     text = "\n".join(lines + ["", "Return the JSON object now."])
     sig = json.dumps(rules, sort_keys=True)
-    ckey = hashlib.sha1("\n".join(lines + [model, g["thumb_name"] or "", PROMPT_VERSION, sig]).encode("utf-8")).hexdigest()
+    parts = lines + [model, g["thumb_name"] or "", PROMPT_VERSION, sig]
+    if provider_of(provider) != "anthropic":   # Anthropic keys stay as before, so saved answers still hit
+        parts.append(provider_of(provider))
+    ckey = hashlib.sha1("\n".join(parts).encode("utf-8")).hexdigest()
+    text = ("Above: the plate render saved in the project.\n" if g["thumb"] else "(The project carries no plate render; go by the numbers.)\n") + text
     content = []
     if g["thumb"]:
         content.append({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": g["thumb"]}})
-    content.append({"type": "text", "text": ("Above: the plate render saved in the project.\n" if g["thumb"] else "(The project carries no plate render; go by the numbers.)\n") + text})
-    return {"lines": lines, "content": content, "key": ckey, "system": model_system(rules)}
+    content.append({"type": "text", "text": text})
+    return {"lines": lines, "text": text, "image": g["thumb"] or None, "content": content, "key": ckey, "system": model_system(rules)}
 
 
 # =============================================================================
@@ -1391,11 +1789,14 @@ input,select,textarea{font:inherit;color:var(--fg);background:var(--bg);border:1
 </section>
 
 <section id="cfg" hidden>
-  <label class="f" for="key">Anthropic API key</label>
-  <input id="key" type="password" autocomplete="off" placeholder="sk-ant-...">
+  <label class="f" for="provider">AI provider</label><select id="provider"></select>
+  <div class="hint">Your own key is used. Only the plate summary and picture go to this provider, never the model file.</div>
+  <label class="f" for="key" id="keylabel">API key</label>
+  <input id="key" type="password" autocomplete="off">
   <div class="hint" id="keyhint"></div>
   <div class="row" style="margin-top:8px"><button id="test">Test key</button><button class="link" id="clearkey">Remove saved key</button></div>
   <label class="f" for="model">Model</label><select id="model"></select>
+  <input id="custom" autocomplete="off" spellcheck="false" placeholder="Model name, exactly as the provider lists it" style="margin-top:6px" hidden>
   <label class="f" for="target">Target printer</label><select id="target"></select>
   <div class="hint">A project set up for another printer is converted to this one first (a copy, keeping its colors), so the answer is for the machine you print on.</div>
   <div class="row" style="margin-top:6px"><button id="reftpl">Refresh printer template</button></div>
@@ -1478,21 +1879,41 @@ function render(){
   const st=$('status'); st.className='status'+(S.error?' err':'');
   if(S.busy){ if(!timer){t0=Date.now();timer=setInterval(tick,500);} tick(); }
   else { if(timer){clearInterval(timer);timer=null;} st.textContent=S.error||S.status||''; }
-  if(!S.settings.key_set && !S.result && !S.busy && !S.error) st.textContent='Add your Anthropic API key in Settings to start.';
+  if(!S.settings.key_set && !S.result && !S.busy && !S.error) st.textContent='Add your '+provLabel(S.settings.provider)+' API key in Settings to start.';
   renderResult(); fillCfg();
 }
-let cfgFilled=false;
+let cfgFilled=false, prov=null;
+const OTHER='__other__';
+function provOf(id){ return (S.settings.providers||[]).find(p=>p.id===id)||null; }
+function provLabel(id){ const p=provOf(id); return p?p.label:'AI'; }
+function fillProvider(){
+  const p=provOf(prov); if(!p) return;
+  $('keylabel').textContent=p.label+' API key';
+  $('key').placeholder=p.placeholder;
+  $('keyhint').textContent=p.key_set?('Using '+(p.key_source==='env'?p.env+' from the environment':'the saved key')+' ending in '+p.key_tail+'. Stored only on this computer, never shown again.'):('No key yet. It stays on this computer and is only sent to '+p.host+'.');
+  $('clearkey').hidden=p.key_source!=='saved';
+}
+function fillModels(){
+  const p=provOf(prov); if(!p) return;
+  $('model').innerHTML=p.models.map(m=>'<option value="'+esc(m.id)+'">'+esc(m.label)+'</option>').join('')+'<option value="'+OTHER+'">Other model name...</option>';
+  $('model').value=p.custom?OTHER:p.model; $('custom').value=p.custom?p.model:''; $('custom').hidden=!p.custom;
+}
+function chosenModel(){ return $('model').value===OTHER?$('custom').value.trim():$('model').value; }
 function fillCfg(){
   const c=S.settings;
-  $('keyhint').textContent=c.key_set?('Using '+(c.key_source==='env'?'ANTHROPIC_API_KEY from the environment':'the saved key')+' ending in '+c.key_tail+'. Stored only on this computer, never shown again.'):'No key yet. It stays on this computer and is only sent to Anthropic.';
-  $('clearkey').hidden=c.key_source!=='saved';
+  if(!prov) prov=c.provider;
+  fillProvider();
   if(cfgFilled) return; cfgFilled=true;
-  $('model').innerHTML=c.models.map(m=>'<option value="'+esc(m.id)+'">'+esc(m.label)+'</option>').join(''); $('model').value=c.model;
+  prov=c.provider;
+  $('provider').innerHTML=c.providers.map(p=>'<option value="'+esc(p.id)+'">'+esc(p.label)+'</option>').join(''); $('provider').value=prov;
+  fillProvider(); fillModels();
   $('pattern').innerHTML=c.patterns.map(p=>'<option>'+esc(p)+'</option>').join(''); $('pattern').value=c.house.pattern;
   for(const k of ['infill','minLayer','primeVolume','ribLength','towerBrim','brimGap']) $(k).value=c.house[k]==null?'':c.house[k];
   $('target').innerHTML='<option value="">Keep the project\'s printer</option>'+c.printers.map(n=>'<option value="'+esc(n)+'">'+esc(n)+'</option>').join(''); $('target').value=c.target||'';
   $('flexi').value=(c.flexi||[]).join('\n');
 }
+$('provider').onchange=()=>{ prov=$('provider').value; $('key').value=''; fillProvider(); fillModels(); $('cfgstatus').textContent=''; };
+$('model').onchange=()=>{ const o=$('model').value===OTHER; $('custom').hidden=!o; if(o) $('custom').focus(); };
 orca.onMessage(m=>{
   if(!m) return;
   if(m.type==='state'){ S=m; if(m.fresh) ticked={}; render(); }
@@ -1507,11 +1928,11 @@ $('gear').onclick=()=>showCfg($('cfg').hidden);
 $('back').onclick=()=>showCfg(false);
 $('save').onclick=()=>{
   const house={}; for(const k of ['infill','minLayer','primeVolume','ribLength','towerBrim','brimGap']) house[k]=$(k).value.trim(); house.pattern=$('pattern').value;
-  send('save_settings',{key:$('key').value.trim(),model:$('model').value,target:$('target').value,house:house,flexi:$('flexi').value.split('\n').map(s=>s.trim()).filter(Boolean)});
+  send('save_settings',{provider:prov,key:$('key').value.trim(),model:chosenModel(),target:$('target').value,house:house,flexi:$('flexi').value.split('\n').map(s=>s.trim()).filter(Boolean)});
   $('key').value='';
 };
-$('test').onclick=()=>{ send('test',{key:$('key').value.trim(),model:$('model').value}); $('cfgstatus').className='status'; $('cfgstatus').textContent='Testing...'; };
-$('clearkey').onclick=()=>send('clear_key');
+$('test').onclick=()=>{ send('test',{provider:prov,key:$('key').value.trim(),model:chosenModel()}); $('cfgstatus').className='status'; $('cfgstatus').textContent='Testing...'; };
+$('clearkey').onclick=()=>send('clear_key',{provider:prov});
 $('reftpl').onclick=()=>send('refresh_template');
 send('hello');
 })();
@@ -1595,26 +2016,32 @@ if orca is not None:
                 c = {}
             return c if isinstance(c, dict) else {}
 
-        def _key(self, c=None):
+        def _provider(self, c=None):
             c = c if c is not None else self._cfg()
-            k = str(c.get("api_key") or "")
-            if k:
-                return k, "saved"
-            k = os.environ.get("ANTHROPIC_API_KEY", "")
-            return (k, "env") if k else ("", None)
+            return provider_of(c.get("provider"))
+
+        def _key(self, c=None, provider=None):
+            c = c if c is not None else self._cfg()
+            return key_for(c, provider or self._provider(c), os.environ)
+
+        def _model(self, c=None, provider=None):
+            c = c if c is not None else self._cfg()
+            return model_for(c, provider or self._provider(c))
 
         def _settings_view(self):
             c = self._cfg()
-            k, src = self._key(c)
+            prov = self._provider(c)
+            k, src = self._key(c, prov)
             R = house_conf(c.get("house"))
             house = {x: (None if R[x] is None else _fmt_num(R[x])) for x in ("minLayer", "primeVolume", "ribLength", "towerBrim", "brimGap")}
             house["infill"] = None if R["infillPct"] is None else _fmt_num(R["infillPct"])
             house["pattern"] = R["pattern"]
             names = list(getattr(self, "_printer_names", []) or [])
             return {"key_set": bool(k), "key_tail": k[-4:] if k else None, "key_source": src,
+                    "provider": prov, "providers": provider_views(c, os.environ),
                     "target": resolve_target(c.get("targetPrinter"), names), "printers": names,
-                    "model": c.get("model") if c.get("model") in MODELS else MODEL_DEFAULT,
-                    "models": [{"id": i, "label": m["label"]} for i, m in MODELS.items()],
+                    "model": self._model(c, prov),
+                    "models": [{"id": i, "label": m["label"]} for i, m in PROVIDERS[prov]["models"].items()],
                     "house": house, "patterns": PATTERNS, "flexi": c.get("flexiDesigners") or []}
 
         # ---- state pushed to the page ------------------------------------------
@@ -1831,7 +2258,7 @@ if orca is not None:
                 self._save_settings(msg)
             elif cmd == "clear_key":
                 c = self._cfg()
-                c.pop("api_key", None)
+                clear_key(c, provider_of(msg.get("provider") or c.get("provider")))
                 self.save_config(json.dumps(c))
                 self._post(type="cfg", message="Saved key removed.")
                 self._push()
@@ -1861,34 +2288,34 @@ if orca is not None:
         def _analyze(self, msg):
             st = self._state
             c = self._cfg()
-            key, _ = self._key(c)
-            model = c.get("model") if c.get("model") in MODELS else MODEL_DEFAULT
+            prov = self._provider(c)
+            key, _ = self._key(c, prov)
+            model = self._model(c, prov)
             rules = house_conf(c.get("house"))
             g = gather(msg["copy"], msg.get("plate_index") or 0, msg.get("name"))
             st["project"] = {"name": msg.get("name"), "plate": g["plate"]["n"], "of": g["plate"]["of"]}
             st["ps"] = g["ps"]
             flexi = flexi_for(g, c.get("flexiDesigners") or [], msg.get("name"))
-            req = build_request(g, rules, flexi, model)
+            req = build_request(g, rules, flexi, model, prov)
             cache = self._load_cache()
             hit = None if msg.get("force") else next((r for r in cache if r.get("key") == req["key"]), None)
             if hit:
                 sug, meta = hit["suggestion"], {"model": hit.get("model"), "cost": hit.get("cost"), "cached": True}
             else:
                 if not key:
-                    st.update(busy=False, status="", error="Add your Anthropic API key in Settings first.")
+                    st.update(busy=False, status="", error=f"Add your {PROVIDERS[prov]['label']} API key in Settings first.")
                     self._push()
                     return
-                st["status"] = "Asking " + MODELS[model]["label"].split(" (")[0]
+                st["status"] = "Asking " + model_label(prov, model)
                 self._push()
-                # 8000, not the ~700 the answer needs: newer models think before answering,
-                # and thinking counts against max_tokens (the Hub learned this 2026-09-22).
-                r = ask_claude(key, model, req["content"], 8000, req["system"])
-                sug = parse_suggestion(r["text"])
-                if not sug:
-                    st.update(busy=False, status="", error="The model did not answer with a settings sheet; press Ask again.")
+                try:
+                    r = ask_for_suggestion(prov, key, model, req)
+                except AIError as e:
+                    st.update(busy=False, status="", error=str(e))
                     self._push()
                     return
-                meta = {"model": r["model"], "cost": estimate_cost(model, r["usage"]), "cached": False}
+                sug = r["suggestion"]
+                meta = {"model": r["model"], "cost": r["cost"], "cached": False}
                 cache = [x for x in cache if x.get("key") != req["key"]] + [{"key": req["key"], "at": time.time(), "suggestion": sug, **{k: meta[k] for k in ("model", "cost")}}]
                 self._save_cache(cache)
             sp = g["facts"].get("support_paint", {}).get("painted_tris") if g["facts"].get("ok") else None
@@ -1917,39 +2344,43 @@ if orca is not None:
 
         def _save_settings(self, msg):
             c = self._cfg()
-            k = str(msg.get("key") or "").strip()
-            if k and not KEY_RE.match(k):
-                self._post(type="cfg", error="That does not look like an Anthropic API key (they start with sk-ant-).")
+            was = self._provider(c)
+            err = apply_ai_settings(c, msg)
+            if err:
+                self._post(type="cfg", error=err)
                 return
-            if k:
-                c["api_key"] = k
-            if msg.get("model") in MODELS:
-                c["model"] = msg["model"]
+            now = self._provider(c)
             h = msg.get("house") if isinstance(msg.get("house"), dict) else {}
             c["house"] = {x: (str(h.get(x)).strip() if h.get(x) is not None else "") for x in ("infill", "minLayer", "primeVolume", "ribLength", "towerBrim", "brimGap", "pattern")}
             c["flexiDesigners"] = [str(x)[:80] for x in (msg.get("flexi") or [])][:100]
             if "target" in msg:
                 c["targetPrinter"] = str(msg.get("target") or "")
             ok = self.save_config(json.dumps(c))
-            self._post(type="cfg", message="Saved." if ok else "", error=None if ok else "Orca could not save the settings.", reset=True)
+            done = "Saved." + (f" The first time you use {PROVIDERS[now]['label']}, Orca asks once to let the plugin reach {_host_name(now)}." if now != was else "")
+            self._post(type="cfg", message=done if ok else "", error=None if ok else "Orca could not save the settings.", reset=True)
             self._push()
 
         def _test(self, msg):
             c = self._cfg()
-            k = str(msg.get("key") or "").strip() or self._key(c)[0]
+            prov = provider_of(msg.get("provider") or c.get("provider"))
+            k = str(msg.get("key") or "").strip() or self._key(c, prov)[0]
             if not k:
-                self._post(type="cfg", error="No key to test.")
+                self._post(type="cfg", error=f"No {PROVIDERS[prov]['label']} key to test.")
                 return
-            model = msg.get("model") if msg.get("model") in MODELS else MODEL_DEFAULT
+            model = str(msg.get("model") or "").strip() or self._model(c, prov)
+            if not MODEL_RE.match(model):
+                self._post(type="cfg", error="That model name has characters a model name never has.")
+                return
             try:
-                r = ask_claude(k, model, "Reply with the single word OK.", 1024, "Reply with the single word OK.")
+                r = ask_ai(prov, k, model, "Reply with the single word OK.", "Reply with the single word OK.", max_tokens=1024)
                 self._post(type="cfg", message=f"Key works ({r['model']} answered {r['text'][:20]!r}).")
-            except RuntimeError as e:
+            except AIError as e:
                 self._post(type="cfg", error=str(e))
 
     @orca.plugin
     class AISettingsAdvisorPlugin(orca.base):
         def register_capabilities(self):
-            # One host, asked for once: the Messages API. Nothing else leaves the computer.
-            orca.request_permissions(network=["https://api.anthropic.com"])
+            # One host, asked for once: the chosen provider's API. Nothing else leaves the computer.
+            # Switching provider later makes Orca ask once for the new host at the first call.
+            orca.request_permissions(network=[PROVIDERS[saved_provider(__file__)]["host"]])
             orca.register_capability(AISettingsAdvisor)
