@@ -6,7 +6,7 @@
 # name = "Aviator"
 # description = "Press Flight to measure the plate, ask Claude, Gemini or OpenAI which settings it needs, apply the ones you tick, and keep an optimized copy in your library."
 # author = "Conduit Lab"
-# version = "0.6.2"
+# version = "0.6.3"
 # ///
 """Aviator - an OrcaSlicer 2.5 plugin.
 
@@ -71,7 +71,7 @@ try:
 except ImportError:  # imported by the offline tests
     orca = None
 
-PLUGIN_VERSION = "0.6.2"
+PLUGIN_VERSION = "0.6.3"
 PROMPT_VERSION = "aviator 0.3"  # 0.3: printer and filament context from the active presets
 
 API_DEFAULT = "https://api.anthropic.com"
@@ -2754,15 +2754,26 @@ def check_library_dir(path):
     return None
 
 
-def library_permissions(lib, isdir=os.path.isdir):
-    """The file permissions the library needs, and nothing more: read and write inside the folder,
-    and create rights in its parent only while the folder does not exist yet."""
-    lib = os.path.abspath(lib)
-    tree = lib.rstrip("\\/") + "/*"
-    out = {"fs_read": [tree], "fs_readwrite": [tree]}
-    if not isdir(lib):
-        out["fs_create"] = [os.path.dirname(lib.rstrip("\\/"))]
-    return out
+def library_permissions(lib):
+    """The file permissions the library needs, and nothing more: read and write of the library
+    folder. OrcaSlicer 2.5 grants exact paths only (no wildcards) and has no create permission to
+    declare: making the folder, and each new file in it, asks the person once in Orca's own dialog."""
+    lib = os.path.abspath(lib).rstrip("\\/")
+    return {"fs_read": [lib], "fs_readwrite": [lib]}
+
+
+def request_permissions(fn, **kw):
+    """Call orca.request_permissions without ever stopping the plugin from loading: a keyword this
+    OrcaSlicer does not know (its TypeError) is dropped and the call is made again, network first."""
+    tries = [kw, {k: v for k, v in kw.items() if k == "network"}, {}]
+    for i, t in enumerate(tries):
+        try:
+            fn(**t)
+            return t
+        except TypeError:
+            if i == len(tries) - 1:
+                raise
+    return {}
 
 
 def safe_name(s, maxlen=80):
@@ -4018,14 +4029,16 @@ if orca is not None:
         def register_capabilities(self):
             # Network: one host, asked for once: the chosen provider's API. Nothing else leaves the
             # computer. Switching provider later makes Orca ask once for the new host at the first call.
-            # Files: the library folder only (read and write inside it; create it in its parent when
-            # it is not there yet). The plugin's own work files live in its storage, which needs no grant.
+            # Files: the library folder only. OrcaSlicer 2.5.4 has no fs_create keyword (passing one
+            # stopped the plugin from activating), so creating the folder and new copies in it is
+            # asked in Orca's dialog. The plugin's own work files live under Orca's data folder,
+            # which needs no grant.
             # Settings saved by the old "AI Settings Advisor" plugin are read here too, so a renamed
             # install asks for the same host and folder and keeps its settings (see migrate_config).
             global _LEGACY_CFG
             root = read_plugin_config(__file__)
             _LEGACY_CFG = legacy_settings(root, plugin_key_for(__file__))
-            orca.request_permissions(network=[PROVIDERS[saved_provider(__file__, root)]["host"]],
-                                     **library_permissions(saved_library_dir(__file__, root)))
+            request_permissions(orca.request_permissions, network=[PROVIDERS[saved_provider(__file__, root)]["host"]],
+                                **library_permissions(saved_library_dir(__file__, root)))
             orca.register_capability(Aviator)
             orca.register_capability(FlightAction)

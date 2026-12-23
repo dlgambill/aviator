@@ -83,7 +83,7 @@ def test_first_load_copies_the_old_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "read_plugin_config", lambda f: orca25(("ai_settings_advisor", "AI Settings Advisor", "0.4.0", old)))
     mod.AviatorPlugin().register_capabilities()
     assert fake.permissions["network"] == ["https://generativelanguage.googleapis.com"]
-    assert fake.permissions["fs_readwrite"] == [lib + "/*"]
+    assert fake.permissions["fs_readwrite"] == [lib]
     cap = mod.Aviator()
     cap.on_load()
     c = json.loads(cap.get_config())
