@@ -193,8 +193,8 @@ def test_registers_flight_action_and_library_permissions(env):
     p = env.fake.permissions
     assert p["network"] == ["https://api.anthropic.com"]
     lib = env.mod.library_dir({})
-    assert p["fs_read"] == [lib + "/*"] and p["fs_readwrite"] == [lib + "/*"]
-    assert set(p) <= {"network", "fs_read", "fs_readwrite", "fs_create"}
+    assert p["fs_read"] == [lib] and p["fs_readwrite"] == [lib]
+    assert set(p) <= {"network", "fs_read", "fs_readwrite"}          # OrcaSlicer 2.5.4's keywords
 
 
 def test_flight_asks_then_apply_saves_an_optimized_copy(env):
