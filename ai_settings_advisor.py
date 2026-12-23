@@ -23,10 +23,14 @@ and the house rules in tuning.js) that runs inside the slicer instead of the Hub
      filament in each slot, goes to the chosen AI (Claude, Gemini or OpenAI)
      with your own API key. Nothing is
      sent until you press the button, and never the mesh itself.
+     The printer and filament context (bed, nozzle, tool heads, speed and layer
+     limits, each filament's temperature range and flow) is read from the active
+     Orca presets, so it works on any printer.
   4. The answer comes back as a settings sheet. House rules (infill, minimum
      layer height, flexi supports, painted supports, prime tower) are enforced
      here in code, and every value is checked against a whitelist of keys and
-     ranges before it can be applied.
+     ranges, then capped to the printer's and the filament's limits, before it
+     can be applied.
   5. "Apply" writes the ticked rows into the active process / filament presets
      through Orca's normal setting-change path. They stay unsaved edits until
      you save the preset, so every change is visible and revertible in Orca.
@@ -59,7 +63,7 @@ except ImportError:  # imported by the offline tests
     orca = None
 
 PLUGIN_VERSION = "0.3.1"
-PROMPT_VERSION = "advisor-plugin 0.2"
+PROMPT_VERSION = "advisor-plugin 0.3"  # 0.3: printer and filament context from the active presets
 
 API_DEFAULT = "https://api.anthropic.com"
 API_VERSION = "2023-06-01"
@@ -494,54 +498,385 @@ def project_lines(ps: dict) -> list:
     return lines
 
 
-def printer_lines(ps: dict) -> list:
-    """The target machine, from the printer preset baked into the copy."""
-    noz = as_list(ps.get("nozzle_diameter"))
-    area = str(ps.get("printable_area") or "")
-    size = None
+# =============================================================================
+# The machine and the material: printer and filament context
+# =============================================================================
+# Read from the active Orca presets through the plugin API when the panel can
+# (live_config()), otherwise from the full config Orca writes into the project
+# copy. The same context feeds the brief (so the AI knows the machine) and the
+# range checks in plan_rows() (so a value is capped to the machine and the
+# filament, whatever the AI said). Anything missing falls back to a
+# conservative value, and the fallback is reported to the user.
+CTX_PRINTER_KEYS = (
+    "printer_model", "nozzle_diameter", "printable_area", "printable_height", "printer_structure",
+    "single_extruder_multi_material", "extruder_type", "nozzle_type",
+    "machine_max_speed_x", "machine_max_speed_y", "machine_max_speed_z",
+    "machine_max_acceleration_x", "machine_max_acceleration_y",
+    "machine_max_acceleration_extruding", "machine_max_acceleration_travel",
+    "max_layer_height", "min_layer_height",
+)
+CTX_FILAMENT_KEYS = (
+    "filament_type", "filament_vendor", "nozzle_temperature_range_low", "nozzle_temperature_range_high",
+    "filament_max_volumetric_speed", "filament_soluble", "filament_is_support",
+)
+_CTX_SCALAR = {"printer_model", "printer_settings_id", "printable_height", "printer_structure", "single_extruder_multi_material"}
+_CTX_STRINGS = {"filament_type", "filament_vendor", "filament_settings_id"}
+
+# Used only when a printer preset leaves a value out (old project, odd preset).
+FALLBACK_NOZZLE = 0.4
+FALLBACK_SPEED = 200        # mm/s: a speed most printers, bed slingers included, can do
+FALLBACK_LAYER_OF_NOZZLE = 0.75
+# A filament preset without its own temperature range: a conservative range by type.
+# Longest prefix wins, so "PLA-CF" and "PETG-HF" find their base material.
+FALLBACK_TEMPS = {
+    "PLA": (190, 230), "PETG": (220, 260), "PET": (220, 260), "PCTG": (230, 260), "ABS": (230, 270),
+    "ASA": (235, 270), "HIPS": (220, 250), "TPU": (200, 235), "TPE": (200, 235), "FLEX": (200, 235),
+    "PVA": (185, 215), "BVOH": (190, 220), "PP": (210, 240), "PA": (250, 290), "NYLON": (250, 290),
+    "PC": (250, 290),
+}
+SPEED_KEYS = ("outer_wall_speed", "inner_wall_speed", "sparse_infill_speed", "initial_layer_speed",
+              "internal_solid_infill_speed", "top_surface_speed", "gap_infill_speed", "bridge_speed",
+              "overhang_3_4_speed", "overhang_4_4_speed", "travel_speed")
+TEMP_KEYS = ("nozzle_temperature", "nozzle_temperature_initial_layer")
+
+
+def split_serialized(key, s):
+    """One value as Orca's plugin API serializes it (Preset.config_value, full_config_value) ->
+    the shape the project config uses: a str for scalars, a list of str for vectors. Number and
+    enum vectors are comma-separated; string lists are ';'-separated and quoted where needed."""
+    if s is None:
+        return None
+    s = str(s)
+    if key in _CTX_SCALAR:
+        return s
+    if key not in _CTX_STRINGS:
+        return [x.strip() for x in s.split(",")] if s != "" else []
+    out, cur, q, i = [], "", False, 0
+    while i < len(s):
+        ch = s[i]
+        if q and ch == "\\" and i + 1 < len(s):
+            cur += s[i + 1]
+            i += 2
+            continue
+        if ch == '"':
+            q = not q
+        elif ch == ";" and not q:
+            out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+        i += 1
+    out.append(cur)
+    return out
+
+
+def live_config(bundle):
+    """The active presets through the plugin API (UI thread): {"printer": {key: serialized},
+    "filaments": [{key: serialized, "name": preset name} per slot]}. Raises if the bundle cannot be
+    read; the caller falls back to the project copy."""
+    pr = bundle.current_printer_preset()
+    printer = {k: pr.config_value(k) for k in CTX_PRINTER_KEYS}
+    printer["printer_settings_id"] = getattr(pr, "name", None)
+    fils = []
+    for p in bundle.current_filament_presets() or []:
+        if p is None:
+            fils.append(None)
+            continue
+        d = {k: p.config_value(k) for k in CTX_FILAMENT_KEYS}
+        d["name"] = getattr(p, "name", None)
+        fils.append(d)
+    return {"printer": printer, "filaments": fils}
+
+
+def _merge_live(ps, live):
+    """The project config with the live preset values laid over it. Live wins: it is what Orca
+    has selected now, unsaved edits included."""
+    cfg = dict(ps or {})
+    if not isinstance(live, dict):
+        return cfg, False
+    used = False
+    for k, v in (live.get("printer") or {}).items():
+        v = split_serialized(k, v)
+        if v not in (None, "", []):
+            cfg[k] = v
+            used = True
+    fils = live.get("filaments") or []
+    if fils and all(isinstance(f, dict) for f in fils):
+        for k in CTX_FILAMENT_KEYS:
+            vals = [split_serialized(k, f.get(k)) for f in fils]
+            if all(v for v in vals):   # every slot answered: one entry per slot (a preset's first column)
+                cfg[k] = [v[0] for v in vals]
+                used = True
+        names = [str(f.get("name") or "") for f in fils]
+        if all(names):
+            cfg["filament_settings_id"] = names
+    return cfg, used
+
+
+def _floats(v):
+    out = []
+    for x in as_list(v):
+        try:
+            out.append(float(str(x).strip().rstrip("%")))
+        except ValueError:
+            out.append(None)
+    return out
+
+
+def _first_pos(v):
+    """First positive number of a vector option (machine_max_* is [normal, silent] per column;
+    the first is normal mode)."""
+    f = [x for x in _floats(v) if x is not None]
+    return f[0] if f and f[0] > 0 else None
+
+
+def _bed_size(cfg):
+    pts = []
+    for p in as_list(cfg.get("printable_area")):
+        for q in str(p).split(","):
+            if "x" in q:
+                try:
+                    a, b = q.split("x", 1)
+                    pts.append((float(a), float(b)))
+                except ValueError:
+                    pass
+    if len(pts) < 3:
+        return None
+    w = max(p[0] for p in pts) - min(p[0] for p in pts)
+    d = max(p[1] for p in pts) - min(p[1] for p in pts)
+    return (_r1(w), _r1(d)) if w > 0 and d > 0 else None
+
+
+def _type_temps(t):
+    t = re.sub(r"[^A-Z]", "", str(t or "").upper())
+    for k in sorted(FALLBACK_TEMPS, key=len, reverse=True):
+        if t.startswith(k):
+            return FALLBACK_TEMPS[k]
+    return None
+
+
+def machine_context(ps, live=None):
+    """Everything the brief and the range checks need about the machine and its filaments.
+    ps: the project copy's config; live: live_config() output or None."""
+    cfg, used_live = _merge_live(ps, live)
+    assumed = []
+    nozzles = [x for x in _floats(cfg.get("nozzle_diameter")) if x and x > 0]
+    nozzle = min(nozzles) if nozzles else None
+    if nozzle is None:
+        nozzle = FALLBACK_NOZZLE
+        assumed.append(f"nozzle diameter not in the printer preset; assumed {FALLBACK_NOZZLE} mm")
+    heads = len(nozzles) or None
+    names = as_list(cfg.get("filament_settings_id"))
+    types = [t.strip() for t in as_list(cfg.get("filament_type"))]
+    n_fil = max(len(names), len(types), 1)
+    semm = str(cfg.get("single_extruder_multi_material") or "").strip() == "1"
+    if heads and heads > 1:
+        mode = "multi-head"
+    elif n_fil > 1 and semm:
+        mode = "one nozzle, filament changer"
+    elif n_fil > 1 and heads == 1:
+        mode = "one nozzle, manual filament swaps"
+    else:
+        mode = "single material"
+
+    bed = _bed_size(cfg)
+    height = _first_pos(cfg.get("printable_height"))
+    if bed is None:
+        assumed.append("bed size not in the printer preset; the plate was not checked against it")
+    sx, sy = _first_pos(cfg.get("machine_max_speed_x")), _first_pos(cfg.get("machine_max_speed_y"))
+    max_xy = min(x for x in (sx, sy) if x) if (sx or sy) else None
+    if max_xy is None:
+        max_xy = FALLBACK_SPEED
+        assumed.append(f"printer max speed not in the printer preset; speeds capped at {FALLBACK_SPEED} mm/s")
+    accel = {k: _first_pos(cfg.get("machine_max_acceleration_" + k)) for k in ("x", "y", "extruding", "travel")}
+
+    lmax = [x for x in _floats(cfg.get("max_layer_height")) if x and x > 0]
+    lmin = [x for x in _floats(cfg.get("min_layer_height")) if x and x > 0]
+    layer_max = min(lmax) if lmax else None
+    if layer_max is None:
+        layer_max = math.floor(nozzle * FALLBACK_LAYER_OF_NOZZLE * 100 + 1e-9) / 100
+        assumed.append(f"max layer height not in the printer preset; assumed {_fmt_num(layer_max)} mm ({int(FALLBACK_LAYER_OF_NOZZLE * 100)}% of the nozzle)")
+    layer_min = max(lmin) if lmin else None
+
+    lo_v, hi_v = _floats(cfg.get("nozzle_temperature_range_low")), _floats(cfg.get("nozzle_temperature_range_high"))
+    mvs = _floats(cfg.get("filament_max_volumetric_speed"))
+    vendors = as_list(cfg.get("filament_vendor"))
+    fils = []
+    for i in range(n_fil):
+        g = lambda arr: arr[i] if i < len(arr) and arr[i] not in ("", "nil", None) else None
+        t, lo, hi = g(types), g(lo_v), g(hi_v)
+        how = "preset"
+        if not (lo and hi and 0 < lo < hi):
+            fb = _type_temps(t)
+            if fb:
+                lo, hi, how = fb[0], fb[1], "type"
+                assumed.append(f"slot {i + 1} ({t}) has no temperature range in its preset; assumed {fb[0]}-{fb[1]} C for {t}")
+            else:
+                lo = hi = None
+                how = None
+                assumed.append(f"slot {i + 1} has no temperature range and an unknown material; nozzle temperatures are left to you")
+        m = g(mvs)
+        fils.append({"slot": i + 1, "name": g(names), "type": t or None, "vendor": g(vendors),
+                     "temp": (int(lo), int(hi)) if lo else None, "temp_from": how,
+                     "mvs": m if m and m > 0 else None})
+    return {"printer": str(cfg.get("printer_settings_id") or cfg.get("printer_model") or "unknown printer"),
+            "model": str(cfg.get("printer_model") or ""),
+            "structure": str(cfg.get("printer_structure") or "") if str(cfg.get("printer_structure") or "") not in ("", "undefine") else None,
+            "nozzle": nozzle, "nozzles": nozzles, "heads": heads, "mode": mode, "filament_count": n_fil,
+            "bed": bed, "height": height, "max_speed": max_xy, "max_speed_z": _first_pos(cfg.get("machine_max_speed_z")),
+            "accel": accel, "layer": (layer_min, layer_max), "filaments": fils,
+            "source": "active presets" if used_live else "project copy", "assumed": assumed}
+
+
+def machine_limits(ctx):
+    """key -> {"lo", "hi", "why"} or {"block": why}: the machine and filament range a value is
+    capped to in plan_rows(), on top of the fixed TUNE ranges."""
+    if not ctx:
+        return {}
+    L = {}
+    for k in SPEED_KEYS:
+        L[k] = {"lo": None, "hi": ctx["max_speed"], "why": "the printer's max speed"}
+    lmin, lmax = ctx["layer"]
+    L["layer_height"] = {"lo": lmin, "hi": lmax, "why": f"the printer's layer range for a {_fmt_num(ctx['nozzle'])} mm nozzle"}
+    first = max(lmax, math.floor(ctx["nozzle"] * FALLBACK_LAYER_OF_NOZZLE * 100 + 1e-9) / 100)
+    L["initial_layer_print_height"] = {"lo": lmin, "hi": first, "why": f"the first layer a {_fmt_num(ctx['nozzle'])} mm nozzle can lay"}
+    temps = [f["temp"] for f in ctx["filaments"]]
+    if temps and all(temps):
+        lo, hi = max(t[0] for t in temps), min(t[1] for t in temps)
+        for k in TEMP_KEYS:
+            L[k] = {"lo": lo, "hi": hi, "why": "the filament's temperature range"} if lo <= hi else {"block": "the slots' temperature ranges do not overlap"}
+    else:
+        for k in TEMP_KEYS:
+            L[k] = {"block": "the filament's temperature range is unknown; set it by hand in Orca"}
+    return L
+
+
+def cap_value(key, value, limits):
+    """A normalized value -> (value, note or None, block reason or None)."""
+    lim = (limits or {}).get(key)
+    if not lim:
+        return value, None, None
+    if lim.get("block"):
+        return value, None, lim["block"]
     try:
-        pts = [tuple(float(c) for c in p.split("x")) for p in as_list(ps.get("printable_area")) if "x" in p] or \
-              [tuple(float(c) for c in p.split("x")) for p in area.split(",") if "x" in p]
-        if pts:
-            size = (_r1(max(p[0] for p in pts) - min(p[0] for p in pts)), _r1(max(p[1] for p in pts) - min(p[1] for p in pts)))
+        v = float(value)
     except ValueError:
-        size = None
-    parts = [str(ps.get("printer_model") or ps.get("printer_settings_id") or "unknown printer")]
+        return value, None, None
+    rule = TUNE.get(key) or {}
+    if lim.get("hi") is not None and v > lim["hi"] + 1e-9:
+        hi = math.floor(lim["hi"]) if rule.get("int") or key in SPEED_KEYS else math.floor(lim["hi"] * 100 + 1e-9) / 100
+        return _fmt_num(hi), f"capped at {_fmt_num(hi)} ({lim['why']})", None
+    if lim.get("lo") is not None and v < lim["lo"] - 1e-9:
+        lo = math.ceil(lim["lo"]) if rule.get("int") or key in SPEED_KEYS else math.ceil(lim["lo"] * 100 - 1e-9) / 100
+        return _fmt_num(lo), f"raised to {_fmt_num(lo)} ({lim['why']})", None
+    return value, None, None
+
+
+def printer_lines(ps: dict, ctx=None) -> list:
+    """The target machine, from the active printer preset (or the one baked into the copy)."""
+    c = ctx or machine_context(ps)
+    parts = [c["printer"]]
+    if c["structure"]:
+        parts.append(c["structure"])
+    noz = c["nozzles"]
     if noz:
-        parts.append(f"{len(noz)} extruder{'s' if len(noz) != 1 else ''} / tool head{'s' if len(noz) != 1 else ''}, nozzle {noz[0]} mm")
-    if size:
-        parts.append(f"bed {size[0]} x {size[1]} mm")
-    if ps.get("printable_height"):
-        parts.append(f"max height {ps.get('printable_height')} mm")
-    return ["PRINTER (active printer preset): " + ", ".join(parts)]
+        sizes = sorted({_fmt_num(x) for x in noz}, key=float)
+        parts.append(f"{len(noz)} extruder{'s' if len(noz) != 1 else ''} / tool head{'s' if len(noz) != 1 else ''}, nozzle {'/'.join(sizes)} mm")
+    else:
+        parts.append(f"nozzle {_fmt_num(c['nozzle'])} mm (assumed)")
+    if c["bed"]:
+        parts.append(f"bed {_fmt_num(c['bed'][0])} x {_fmt_num(c['bed'][1])} mm")
+    if c["height"]:
+        parts.append(f"max height {_fmt_num(c['height'])} mm")
+    out = ["PRINTER (" + c["source"] + "): " + ", ".join(parts)]
+    a = c["accel"]
+    lim = [f"max speed {_fmt_num(c['max_speed'])} mm/s"]
+    acc = [f"{k} {_fmt_num(v)}" for k, v in (("print", a.get("extruding")), ("travel", a.get("travel"))) if v]
+    if acc:
+        lim.append("max acceleration " + ", ".join(acc) + " mm/s2")
+    lo, hi = c["layer"]
+    lim.append(f"layer height {_fmt_num(lo) + '-' if lo else 'up to '}{_fmt_num(hi)} mm")
+    out.append("MACHINE LIMITS: " + "; ".join(lim))
+    if c["mode"] == "multi-head":
+        out.append("MATERIAL HANDLING: several tool heads; each holds its own filament and tool changes are automatic.")
+    elif c["mode"] == "one nozzle, filament changer":
+        out.append(f"MATERIAL HANDLING: one nozzle fed by a filament changer ({c['filament_count']} slots); each change purges through the prime tower or into infill.")
+    elif c["mode"] == "one nozzle, manual filament swaps":
+        out.append(f"MATERIAL HANDLING: one nozzle and no filament changer; the {c['filament_count']} filaments mean the person swaps filament by hand at each change.")
+    else:
+        out.append("MATERIAL HANDLING: one filament.")
+    return out
 
 
-def filament_lines(ps: dict, used_slots=None) -> list:
-    """What each filament slot holds in Orca, with the temps those presets carry."""
-    names = as_list(ps.get("filament_settings_id"))
-    types = as_list(ps.get("filament_type"))
-    vendors = as_list(ps.get("filament_vendor"))
+def filament_lines(ps: dict, used_slots=None, ctx=None) -> list:
+    """What each filament slot holds in Orca, with the temps and flow limit those presets carry."""
+    c = ctx or machine_context(ps)
     colors = as_list(ps.get("filament_colour"))
     temps = as_list(ps.get("nozzle_temperature"))
     beds = {k: as_list(ps.get(k)) for k in ("hot_plate_temp", "textured_plate_temp", "cool_plate_temp")}
-    n = max(len(names), len(types), len(colors), 0)
-    out = ["FILAMENT SLOTS SET IN ORCA (slot: preset, type, color, nozzle temp; bed temps by plate type)" +
+    names = as_list(ps.get("filament_settings_id")) or [f["name"] or "" for f in c["filaments"]]
+    n = max(len(names), len(as_list(ps.get("filament_type"))), len(colors), 0)
+    out = ["FILAMENT SLOTS SET IN ORCA (slot: preset, type, color, nozzle temp and the filament's range; bed temps by plate type; max flow)" +
            ("; slots the plate uses: " + ", ".join(str(s) for s in sorted(used_slots)) if used_slots else "") + ":"]
     for i in range(n):
         g = lambda arr: arr[i] if i < len(arr) and arr[i] not in ("", "nil") else None
-        bits = [x for x in (g(names), g(types), g(vendors), g(colors)) if x]
+        f = c["filaments"][i] if i < len(c["filaments"]) else {}
+        bits = [x for x in (g(names) or f.get("name"), f.get("type"), f.get("vendor"), g(colors)) if x]
         if g(temps):
             bits.append(g(temps) + " C nozzle")
+        if f.get("temp"):
+            bits.append(f"range {f['temp'][0]}-{f['temp'][1]} C" + (" (assumed for the type)" if f.get("temp_from") == "type" else ""))
         bt = [f"{k.split('_')[0]} {g(v)}" for k, v in beds.items() if g(v)]
         if bt:
             bits.append("bed " + "/".join(bt) + " C")
+        if f.get("mvs"):
+            bits.append(f"max flow {_fmt_num(f['mvs'])} mm3/s")
         out.append(f"  {i + 1}: " + ", ".join(bits))
     if n == 0:
         out.append("  (no filament settings in the project)")
     return out
 
 
-def model_brief_lines(name, facts, objects, ps, plate, flexi=None) -> list:
+def machine_summary(ctx) -> dict:
+    """The context in a small, JSON-safe form for the panel and the saved result."""
+    return {"printer": ctx["printer"], "nozzle": ctx["nozzle"], "heads": ctx["heads"], "mode": ctx["mode"],
+            "bed": list(ctx["bed"]) if ctx["bed"] else None, "height": ctx["height"], "max_speed": ctx["max_speed"],
+            "layer": list(ctx["layer"]), "filaments": [{"slot": f["slot"], "type": f["type"], "temp": list(f["temp"]) if f["temp"] else None}
+                                                       for f in ctx["filaments"]],
+            "source": ctx["source"], "assumed": list(ctx["assumed"])}
+
+
+def fit_lines(facts, ctx) -> list:
+    """Warnings when the plate does not fit the machine."""
+    out = []
+    if not (facts and facts.get("ok") and ctx):
+        return out
+    if ctx["bed"]:
+        w, d = facts["size_mm"][0], facts["size_mm"][1]
+        bw, bd = ctx["bed"]
+        if not ((w <= bw and d <= bd) or (w <= bd and d <= bw)):
+            out.append(f"FIT: the plate's footprint ({w} x {d} mm) is larger than the bed ({_fmt_num(bw)} x {_fmt_num(bd)} mm) - say so in \"watch\".")
+    if ctx["height"] and facts.get("height_mm") and facts["height_mm"] > ctx["height"]:
+        out.append(f"FIT: the tallest point ({facts['height_mm']} mm) is above the printer's max height ({_fmt_num(ctx['height'])} mm) - say so in \"watch\".")
+    return out
+
+
+def limits_line(ctx) -> str:
+    """What the code will cap after the answer, stated so the AI can stay inside it."""
+    L = machine_limits(ctx)
+    bits = [f"speeds at most {_fmt_num(ctx['max_speed'])} mm/s"]
+    lo, hi = ctx["layer"]
+    bits.append(f"layer_height {_fmt_num(lo) + '-' if lo else 'at most '}{_fmt_num(hi)} mm")
+    t = L.get("nozzle_temperature") or {}
+    if t.get("block"):
+        bits.append("nozzle temperatures are not changed (" + t["block"].split(";")[0] + ")")
+    elif t:
+        bits.append(f"nozzle_temperature {t['lo']}-{t['hi']} C")
+    return "LIMITS (enforced after you answer, values outside are capped): " + "; ".join(bits) + "."
+
+
+def model_brief_lines(name, facts, objects, ps, plate, flexi=None, ctx=None) -> list:
+    ctx = ctx or machine_context(ps)
     L = ["FILE: " + name]
     md = (facts or {}).get("metadata") or {}
     tit = [x for x in (f'title "{md["Title"]}"' if md.get("Title") else None,
@@ -579,9 +914,13 @@ def model_brief_lines(name, facts, objects, ps, plate, flexi=None) -> list:
         L.append("GEOMETRY: not measured (" + str((facts or {}).get("reason") or "no mesh") + ")")
     if objects:
         L.append("OBJECTS (name, filament slot): " + "; ".join(f"{o['name']}{' (' + str(o['extruder']) + ')' if o.get('extruder') else ''}" for o in objects[:16]) + ("; ..." if len(objects) > 16 else ""))
-    L.extend(printer_lines(ps))
-    L.extend(filament_lines(ps, {o["extruder"] for o in objects or [] if o.get("extruder")}))
-    heads, nfil = len(as_list(ps.get("nozzle_diameter"))), len(as_list(ps.get("filament_settings_id")))
+    L.extend(printer_lines(ps, ctx))
+    L.extend(filament_lines(ps, {o["extruder"] for o in objects or [] if o.get("extruder")}, ctx))
+    L.extend(fit_lines(facts, ctx))
+    L.append(limits_line(ctx))
+    if ctx["assumed"]:
+        L.append("ASSUMED (missing from the presets): " + "; ".join(ctx["assumed"]))
+    heads, nfil = ctx["heads"] or 0, ctx["filament_count"]
     if heads > 1 and nfil > heads:
         L.append(f"NOTE: {nfil} filament slots on a {heads}-head printer - the person has not yet decided how to fit them "
                  "(merge colors, reassign parts, or print with filament swaps). Say in \"watch\" which colors look closest "
@@ -615,8 +954,10 @@ def _one_of(*vals):
 
 # key -> rule. Only these keys can be applied; anything else the model says is shown as advice.
 TUNE = {
-    "layer_height": _num(0.04, 0.32),
-    "initial_layer_print_height": _num(0.08, 0.4),
+    # Sanity ranges for any nozzle up to 1.2 mm; the printer's own range is applied on top
+    # (machine_limits), so a 0.4 nozzle is still held to its preset's max layer height.
+    "layer_height": _num(0.04, 1.2),
+    "initial_layer_print_height": _num(0.04, 1.2),
     "wall_loops": _num(1, 10, True),
     "top_shell_layers": _num(0, 20, True),
     "bottom_shell_layers": _num(0, 20, True),
@@ -878,7 +1219,7 @@ def house_conf(h: dict | None = None, base: dict | None = None) -> dict:
         "infillPct": infill,
         "infill": None if infill is None else _fmt_num(infill) + "%",
         "pattern": pat,
-        "minLayer": num_or_off("minLayer", 0.04, 0.32),
+        "minLayer": num_or_off("minLayer", 0.04, 1.2),
         "primeVolume": num_or_off("primeVolume", 1, 150),
         "ribLength": num_or_off("ribLength", 0, 50),
         "towerBrim": num_or_off("towerBrim", 0, 20),
@@ -982,7 +1323,7 @@ def house_rules(ps, settings, h):
     res = _tower_rules(R, res)
     res = _prime_rules(ps, R, res)
     res = brim_rules(ps, R, res)
-    res = _idle_rules(R, res)
+    res = _idle_rules(R, res, h.get("machine"))
     res = _support_rules(ps, R, h, res)
     return _flexi_off_rules(h, res)
 
@@ -1154,10 +1495,12 @@ def brim_rules(ps, R, res):
     return {"settings": settings, "notes": notes}
 
 
-def _idle_rules(R, res):
+def _idle_rules(R, res, ctx=None):
     """The temperature parked heads hold, one number for every filament (allSlots: written over
-    mixed materials too)."""
+    mixed materials too). Only on a printer with several heads: one head never parks."""
     if R.get("idleTemp") is None:
+        return res
+    if ctx and ctx.get("heads") == 1:
         return res
     want = str(R["idleTemp"])
     settings = []
@@ -1210,7 +1553,12 @@ def _flexi_off_rules(h, res):
 
 
 def plan_rows(ps, ai_rows, h):
-    """Everything the panel shows: each row is 'apply' (tickable), 'same', 'blocked' or 'advice'."""
+    """Everything the panel shows: each row is 'apply' (tickable), 'same', 'blocked' or 'advice'.
+    h["machine"] is machine_context() (built from ps when absent); every value is capped to it."""
+    h = dict(h or {})
+    ctx = h.get("machine") or machine_context(ps)
+    h["machine"] = ctx
+    limits = machine_limits(ctx)
     hr = house_rules(ps, ai_rows, h)
     types = [t.strip().upper() for t in as_list((ps or {}).get("filament_type")) if t.strip()]
     one_material = bool(types) and all(t == types[0] for t in types)
@@ -1244,6 +1592,21 @@ def plan_rows(ps, ai_rows, h):
         if TUNE[key]["filament"] and not one_material and not all_slots:
             rows.append({**base, "status": "blocked", "reason": "the slots hold different materials; set it per filament in Orca"})
             continue
+        # RULE: the value fits this machine and this filament (capped, or refused when unknown).
+        capped, cap_note, cap_block = cap_value(key, n["value"], limits)
+        if cap_block:
+            rows.append({**base, "status": "blocked", "reason": cap_block})
+            continue
+        if cap_note:
+            n = {"value": capped}
+            m = re.match(r"^\s*-?\d+(?:\.\d+)?\s*(\S*)", shown)
+            unit = m.group(1) if m else ""
+            base["value"] = capped + (" " + unit if unit else "")
+            base["why"] = (base["why"] + " · " if base["why"] else "") + cap_note
+            base["capped"] = True
+            if cur and all(c == n["value"] for c in cur) and not (all_slots and len(cur) < n_fil):
+                rows.append({**base, "status": "same", "set": n["value"], "reason": f"already {n['value']}"})
+                continue
         rows.append({**base, "status": "apply", "set": n["value"], "current": cur_now, "filament": TUNE[key]["filament"], **({"allSlots": True} if all_slots else {})})
     for nt in hr["notes"]:
         rows.append({"key": nt["key"], "label": nt["key"], "value": nt["value"], "why": "", "status": "blocked", "reason": nt["reason"]})
@@ -1253,7 +1616,7 @@ def plan_rows(ps, ai_rows, h):
 # =============================================================================
 # Prompt and answer
 # =============================================================================
-def house_line(R) -> str:
+def house_line(R, ctx=None) -> str:
     """The HOUSE RULES line of the prompt, built from the user's own preferences, so a preference
     that is off is not stated either. The same rules are enforced in code after the answer."""
     if R.get("infillPct") is not None:
@@ -1275,7 +1638,7 @@ def house_line(R) -> str:
     if R.get("primeTower") != "0" and pt:
         tower += f" The prime tower's size is fixed ({', '.join(pt)}) - do not suggest prime tower size changes."
     idle = (f" Parked heads hold {R['idleTemp']} C while another head prints (idle_temperature {R['idleTemp']}) - do not suggest idle or standby temperatures."
-            if R.get("idleTemp") is not None else "")
+            if R.get("idleTemp") is not None and not (ctx and ctx.get("heads") == 1) else "")
     brim = (f" A brim, when a part needs one, is always outer only (brim_type outer_only) with a {_fmt_num(R['brimGap'])} mm gap "
             "(brim_object_gap) - decide only whether a brim is needed and its width." if R.get("brimGap") is not None else "")
     F = R.get("force") or {}
@@ -1291,15 +1654,15 @@ def house_line(R) -> str:
             " When an area of a non-flexi model needs support the designer did not give it, say where in \"watch\" (e.g. \"wing tips overhang - paint supports there\").")
 
 
-def model_system(R) -> str:
+def model_system(R, ctx=None) -> str:
     return "\n".join([
-        "You choose slicer settings for a 3MF project that is about to be sliced in OrcaSlicer. The target printer is described under PRINTER (from the active printer preset); if it has several tool heads, each holds one filament and tool changes are automatic.",
+        "You choose slicer settings for a 3MF project that is about to be sliced in OrcaSlicer, on whatever printer the person has: a bed slinger, a CoreXY, a printer with a filament changer or one with several tool heads. The target printer is described under PRINTER, MACHINE LIMITS and MATERIAL HANDLING (from the active printer preset); go by those, never by what a typical printer can do.",
         "You are given: the plate render saved in the project (an image, when there is one); geometry MEASURED from the meshes (sizes in mm, the tallest part against its narrowest base, what share of the surface faces down steeply enough to need support at Orca's 30 degree default, undersides that float, bed contact, painted faces, solid volume); the settings Orca would slice with right now (often the designer's profile, sometimes for a different printer); and the filament set in each slot.",
         "Recommend the settings a careful operator would set before slicing this specific model for this specific machine and material. Anchor on the current settings: keep what is right, change only what the geometry, the material, or the printer calls for, and say why in a few words. Use Orca's setting keys so a person can find them. Temperatures follow the filament in the slots, not the designer's file.",
         "Do not guess at geometry you were not given; the numbers are the truth, the image is for context (shape, detail, how parts sit). If the project already carries a support or brim choice that the numbers agree with, keep it and say so.",
         "GOAL: the best-looking print at the fastest speed that still looks that good: spend time only where someone will see it, and never slow a whole print down for detail it does not have. Change something only when the model gives you a reason; do not list a setting whose value the project already has.",
-        "SPEEDS are part of every answer, never skipped: check outer_wall_speed, inner_wall_speed, sparse_infill_speed, internal_solid_infill_speed, top_surface_speed and initial_layer_speed (and bridge_speed / overhang speeds when the overhang numbers call for it) against THIS model. Visible detail, small parts and short layers want slower outer walls and top surfaces; large, simple or hidden areas want inner walls, infill and solid infill as fast as the filament allows. The flow limit is speed (mm/s) x line width (mm) x layer height (mm) <= filament_max_volumetric_speed (mm3/s): work it out from the numbers given, stay just under it for hidden features, and say the mm3/s in \"why\" when a speed is set by that limit. Never exceed the printer's max speeds. The current speeds were usually set for another printer or model, so expect to change some; if every speed really is right, say so in the summary.",
-        house_line(R),
+        "SPEEDS are part of every answer, never skipped: check outer_wall_speed, inner_wall_speed, sparse_infill_speed, internal_solid_infill_speed, top_surface_speed and initial_layer_speed (and bridge_speed / overhang speeds when the overhang numbers call for it) against THIS model. Visible detail, small parts and short layers want slower outer walls and top surfaces; large, simple or hidden areas want inner walls, infill and solid infill as fast as the filament allows. The flow limit is speed (mm/s) x line width (mm) x layer height (mm) <= filament_max_volumetric_speed (mm3/s): work it out from the numbers given, stay just under it for hidden features, and say the mm3/s in \"why\" when a speed is set by that limit. Never exceed the printer's max speeds under MACHINE LIMITS, and scale speeds, layer heights and line widths to the nozzle diameter given. The current speeds were usually set for another printer or model, so expect to change some; if every speed really is right, say so in the summary.",
+        house_line(R, ctx),
         "These keys can be applied with one click, so prefer them: " + ", ".join(TUNE) + ". Other Orca keys are allowed but are shown as advice to set by hand.",
         "Write in American English (color, not colour).",
         "Answer with ONE JSON object and nothing else, no code fence, this shape:",
@@ -1737,8 +2100,9 @@ def saved_provider(plugin_file):
 # =============================================================================
 # One analysis, start to finish (no orca calls: testable offline)
 # =============================================================================
-def gather(copy_path, plate_index=0, project_name=None):
-    """Read the exported copy -> everything the brief needs."""
+def gather(copy_path, plate_index=0, project_name=None, live=None):
+    """Read the exported copy -> everything the brief needs. live: live_config() of the active
+    presets, read on the UI thread; without it the machine comes from the copy alone."""
     with zipfile.ZipFile(copy_path) as zf:
         names = {i.filename.lstrip("/"): i for i in zf.infolist()}
         ps = {}
@@ -1763,13 +2127,22 @@ def gather(copy_path, plate_index=0, project_name=None):
     obj_ids = (plate["objects"] if plate and len(plates) > 1 else list(pl["names"]))
     objects = [{"name": pl["names"].get(i, f"object {i}"), "extruder": pl["extruders"].get(i)} for i in obj_ids if i in pl["names"]]
     return {"ps": ps, "facts": facts, "objects": objects, "plate": {"n": plate_id, "of": max(len(plates), 1)},
-            "thumb": thumb, "thumb_name": thumb_name, "name": project_name or os.path.basename(copy_path)}
+            "machine": machine_context(ps, live), "thumb": thumb, "thumb_name": thumb_name, "name": project_name or os.path.basename(copy_path)}
 
 
-def resolve_target(cfg_value, names):
-    """The printer preset Analyze switches to. Not set yet -> the first Snapmaker U1 0.4 preset
-    Orca offers; "" -> none (keep the project's printer); a saved name -> that name if Orca still has it."""
+def legacy_target(c) -> bool:
+    """A config saved by 0.3 before Target printer existed: it keeps 0.3's default target."""
+    c = c if isinstance(c, dict) else {}
+    return "targetPrinter" not in c and any(k in c for k in ("api_key", "model", "keys", "models", "house", "flexiDesigners", "provider"))
+
+
+def resolve_target(cfg_value, names, legacy=False):
+    """The printer preset Analyze switches to. "" or not set -> none (keep the project's printer,
+    whatever it is); a saved name -> that name if Orca still has it. legacy (a 0.3 config that never
+    saved a target): 0.3's default, the first Snapmaker U1 0.4 preset Orca offers."""
     names = [str(n) for n in names or []]
+    if cfg_value is None and not legacy:
+        return ""
     if cfg_value is None:
         u1 = [n for n in names if "snapmaker u1" in n.lower()]
         return next((n for n in u1 if "0.4" in n), u1[0] if u1 else "")
@@ -2056,7 +2429,8 @@ def flexi_for(g, designers, project_name):
 def build_request(g, rules, flexi, model, provider="anthropic"):
     """The provider-neutral request: system prompt, text brief, optional plate image (base64 PNG).
     "content" is the same brief as Anthropic content blocks, kept for older callers."""
-    lines = model_brief_lines(g["name"], g["facts"], g["objects"], g["ps"], g["plate"], flexi)
+    ctx = g.get("machine") or machine_context(g["ps"])
+    lines = model_brief_lines(g["name"], g["facts"], g["objects"], g["ps"], g["plate"], flexi, ctx)
     text = "\n".join(lines + ["", "Return the JSON object now."])
     sig = json.dumps(rules, sort_keys=True)
     parts = lines + [model, g["thumb_name"] or "", PROMPT_VERSION, sig]
@@ -2068,7 +2442,7 @@ def build_request(g, rules, flexi, model, provider="anthropic"):
     if g["thumb"]:
         content.append({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": g["thumb"]}})
     content.append({"type": "text", "text": text})
-    return {"lines": lines, "text": text, "image": g["thumb"] or None, "content": content, "key": ckey, "system": model_system(rules)}
+    return {"lines": lines, "text": text, "image": g["thumb"] or None, "content": content, "key": ckey, "system": model_system(rules, ctx)}
 
 
 # =============================================================================
@@ -2410,7 +2784,7 @@ if orca is not None:
             names = list(getattr(self, "_printer_names", []) or [])
             return {"key_set": bool(k), "key_tail": k[-4:] if k else None, "key_source": src,
                     "provider": prov, "providers": provider_views(c, os.environ),
-                    "target": resolve_target(c.get("targetPrinter"), names), "printers": names,
+                    "target": resolve_target(c.get("targetPrinter"), names, legacy_target(c)), "printers": names,
                     "model": self._model(c, prov),
                     "models": [{"id": i, "label": m["label"]} for i, m in PROVIDERS[prov]["models"].items()],
                     **house_view(c)}
@@ -2506,7 +2880,8 @@ if orca is not None:
                     path = plater.project_path()
                     name = os.path.splitext(os.path.basename(path))[0] if path else "Untitled project"
                     plate_index = model.current_plate_index()
-                    target = resolve_target(self._cfg().get("targetPrinter"), self._printer_names)
+                    cfg = self._cfg()
+                    target = resolve_target(cfg.get("targetPrinter"), self._printer_names, legacy_target(cfg))
                     tpl = os.path.join(self._storage, template_name(target)) if target else None
                     if msg.get("capture"):
                         # Step 2 of a first conversion: Orca has switched to the target, so this
@@ -2537,7 +2912,12 @@ if orca is not None:
                     self._state.update(busy=False, error=f"Could not read the project: {e}")
                     self._push()
                     return
-                msg.update(copy=copy, name=name, plate_index=plate_index)
+                try:
+                    # The machine and filaments as Orca has them selected now (UI thread).
+                    live = live_config(orca.host.preset_bundle())
+                except Exception:
+                    live = None  # the copy carries the same full config; machine_context says which was used
+                msg.update(copy=copy, name=name, plate_index=plate_index, live=live)
             if self._q is not None:
                 self._q.put(msg)
 
@@ -2663,7 +3043,7 @@ if orca is not None:
             key, _ = self._key(c, prov)
             model = self._model(c, prov)
             rules = rules_for_config(c)
-            g = gather(msg["copy"], msg.get("plate_index") or 0, msg.get("name"))
+            g = gather(msg["copy"], msg.get("plate_index") or 0, msg.get("name"), msg.get("live"))
             st["project"] = {"name": msg.get("name"), "plate": g["plate"]["n"], "of": g["plate"]["of"]}
             st["ps"] = g["ps"]
             flexi = flexi_for(g, c.get("flexiDesigners") or [], msg.get("name"))
@@ -2690,8 +3070,12 @@ if orca is not None:
                 cache = [x for x in cache if x.get("key") != req["key"]] + [{"key": req["key"], "at": time.time(), "suggestion": sug, **{k: meta[k] for k in ("model", "cost")}}]
                 self._save_cache(cache)
             sp = g["facts"].get("support_paint", {}).get("painted_tris") if g["facts"].get("ok") else None
-            rows = plan_rows(g["ps"], sug["settings"], {"rules": rules, "flexi": flexi, "supportPaint": sp, "structural": sug["structural"]})
-            st["result"] = {**sug, "rows": rows, "facts": g["facts"] if g["facts"].get("ok") else {"ok": False, "reason": g["facts"].get("reason")}, **meta}
+            rows = plan_rows(g["ps"], sug["settings"], {"rules": rules, "flexi": flexi, "supportPaint": sp, "structural": sug["structural"],
+                                                       "machine": g["machine"]})
+            st["result"] = {**sug, "rows": rows, "facts": g["facts"] if g["facts"].get("ok") else {"ok": False, "reason": g["facts"].get("reason")}, **meta,
+                            "machine": machine_summary(g["machine"]),
+                            # What was assumed shows first under Watch, so the person knows what to check.
+                            "watch": ["Assumed: " + a for a in g["machine"]["assumed"]] + list(sug.get("watch") or [])}
             st["result"].pop("settings", None)
             st.update(busy=False, error=None, status="")
             self._push(fresh=True)
