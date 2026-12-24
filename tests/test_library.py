@@ -119,9 +119,62 @@ def test_check_library_dir():
 def test_library_permissions_ask_for_the_folder_only(tmp_path):
     lib = str(tmp_path / "lib")
     p = A.library_permissions(lib)
-    assert p == {"fs_read": [lib], "fs_readwrite": [lib]}           # exact paths: Orca 2.5 has no wildcards
+    assert p == {"fs_read": [lib + "/*"], "fs_readwrite": [lib + "/*"]}   # Orca 2.5 tree grant
     os.mkdir(lib)
     assert A.library_permissions(lib + os.sep) == p
+
+
+def _orca_grant_covers(grant, target):
+    """OrcaSlicer 2.5.4's fs_grant_covers (PluginAuditManager.cpp), for absolute paths without
+    symlinks: "<dir>/*" (the only wildcard, final component only) covers the folder and every path
+    below it; any other grant covers that one path."""
+    if grant.endswith("/*") and grant.count("*") == 1:
+        root = os.path.normpath(grant[:-2])
+        if not os.path.isabs(root):
+            return False
+        t = os.path.normpath(target)
+        return t == root or t.startswith(root.rstrip(os.sep) + os.sep)
+    return os.path.normpath(grant) == os.path.normpath(target)
+
+
+def test_orca_matcher_port_agrees_with_orca_docs(tmp_path):
+    lib = str(tmp_path / "lib")
+    assert _orca_grant_covers(lib + "/*", os.path.join(lib, "a", "b.3mf"))
+    assert _orca_grant_covers(lib + "/*", lib)
+    assert not _orca_grant_covers(lib + "/*", lib + "-other")
+    assert not _orca_grant_covers(lib, os.path.join(lib, "a.3mf"))        # the 0.6.3-0.7.0 bug
+    assert not _orca_grant_covers("lib/*", "lib/a")                        # relative roots never match
+
+
+def test_library_permissions_cover_every_library_read_and_write(tmp_path):
+    """The reads Orca blocked on 0.7.0: listing the folder, opening each record and each copy."""
+    lib = str(tmp_path / "Aviator Library")
+    os.mkdir(lib)
+    p = A.library_permissions(lib)
+    fp = "f" * 40
+    target = A.library_file_for(lib, "Dumpling Dragon", "Snapmaker U1", fp, [])
+    record = A.record_path(target)
+    for path in (lib, target, record):
+        assert any(_orca_grant_covers(g, path) for g in p["fs_read"]), path
+        assert any(_orca_grant_covers(g, path) for g in p["fs_readwrite"]), path
+    outside = str(tmp_path / "elsewhere.3mf")
+    assert not any(_orca_grant_covers(g, outside) for g in p["fs_read"] + p["fs_readwrite"])
+
+
+def test_library_permissions_on_a_windows_path():
+    """Danny's folder: Orca on Windows takes either separator, so "C:\\...\\Aviator Library/*"
+    is a tree grant there (its filename is "*" and its parent is absolute)."""
+    import ntpath
+    lib = r"C:\Users\Danny\Documents\Aviator Library"
+    real_abspath = A.os.path.abspath
+    try:
+        A.os.path.abspath = ntpath.abspath
+        p = A.library_permissions(lib + "\\")
+    finally:
+        A.os.path.abspath = real_abspath
+    assert p == {"fs_read": [lib + "/*"], "fs_readwrite": [lib + "/*"]}
+    g = p["fs_read"][0]
+    assert ntpath.basename(g) == "*" and ntpath.isabs(ntpath.dirname(g))
 
 
 def _orca_254(fs_read=(), fs_readwrite=(), network_http=(), network_socket=(), process=(), threading=False, network=()):

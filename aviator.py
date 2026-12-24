@@ -6,7 +6,7 @@
 # name = "Aviator"
 # description = "Press Flight to measure the plate, ask Claude, Gemini or OpenAI which settings it needs, apply the ones you tick, and keep an optimized copy in your library."
 # author = "Conduit Lab"
-# version = "0.7.0"
+# version = "0.7.1"
 # ///
 """Aviator - an OrcaSlicer 2.5 plugin.
 
@@ -73,7 +73,7 @@ try:
 except ImportError:  # imported by the offline tests
     orca = None
 
-PLUGIN_VERSION = "0.7.0"
+PLUGIN_VERSION = "0.7.1"
 PROMPT_VERSION = "aviator 0.4"  # 0.4: analysis first, a full plan across every area, preferences only when set
 
 API_DEFAULT = "https://api.anthropic.com"
@@ -2824,10 +2824,15 @@ def check_library_dir(path):
 
 def library_permissions(lib):
     """The file permissions the library needs, and nothing more: read and write of the library
-    folder. OrcaSlicer 2.5 grants exact paths only (no wildcards) and has no create permission to
-    declare: making the folder, and each new file in it, asks the person once in Orca's own dialog."""
+    folder and everything in it. OrcaSlicer 2.5's audit matches an exact path only against that
+    one path, so a bare folder grant lets Aviator list the folder but blocks every copy and record
+    inside it; the "<dir>/*" tree grant (the only wildcard, as the final component) covers the
+    folder itself and every path below it (docs/HLSD/plugin-permissions.md, fs_grant_covers in
+    PluginAuditManager.cpp, v2.5.4). There is no create permission to declare: making the folder
+    asks the person once in Orca's own dialog."""
     lib = os.path.abspath(lib).rstrip("\\/")
-    return {"fs_read": [lib], "fs_readwrite": [lib]}
+    tree = lib + "/*"
+    return {"fs_read": [tree], "fs_readwrite": [tree]}
 
 
 def request_permissions(fn, **kw):
@@ -4105,9 +4110,10 @@ if orca is not None:
         def register_capabilities(self):
             # Network: one host, asked for once: the chosen provider's API. Nothing else leaves the
             # computer. Switching provider later makes Orca ask once for the new host at the first call.
-            # Files: the library folder only. OrcaSlicer 2.5.4 has no fs_create keyword (passing one
-            # stopped the plugin from activating), so creating the folder and new copies in it is
-            # asked in Orca's dialog. The plugin's own work files live under Orca's data folder,
+            # Files: the library folder and everything in it ("<lib>/*"; a bare folder path would
+            # cover only the folder, not the copies and records inside). OrcaSlicer 2.5.4 has no
+            # fs_create keyword (passing one stopped the plugin from activating), so creating the
+            # folder itself is asked in Orca's dialog. The plugin's own work files live under Orca's data folder,
             # which needs no grant.
             # Settings saved by the old "AI Settings Advisor" plugin are read here too, so a renamed
             # install asks for the same host and folder and keeps its settings (see migrate_config).
