@@ -75,7 +75,7 @@ def test_bad_preference_falls_back_or_turns_off():
 def test_new_whitelist_keys_are_checked():
     assert A.normalize("idle_temperature", "220") == {"value": "220"} and "error" in A.normalize("idle_temperature", "400")
     assert A.normalize("resolution", "0.02") == {"value": "0.02"} and "error" in A.normalize("resolution", "0.5")
-    assert A.normalize("enable_arc_fitting", "off") == {"value": "0"}
+    assert A.normalize("enable_arc_fitting", "off") == {"value": "disabled"}   # an enum since Orca 2.5
     assert A.normalize("support_top_z_distance", "0.25 mm") == {"value": "0.25"} and "error" in A.normalize("support_top_z_distance", "3")
     assert A.normalize("support_material_interface_fan_speed", "-1") == {"value": "-1"}
     assert A.TUNE["idle_temperature"]["filament"] and A.TUNE["support_material_interface_fan_speed"]["filament"]
