@@ -6,7 +6,7 @@
 # name = "Aviator"
 # description = "Press Flight to measure the plate, ask Claude, Gemini or OpenAI which settings it needs, apply the ones you tick, and keep an optimized copy in your library."
 # author = "Conduit Lab"
-# version = "0.7.1"
+# version = "0.8.0"
 # ///
 """Aviator - an OrcaSlicer 2.5 plugin.
 
@@ -46,10 +46,13 @@ One file, Python standard library only, nothing else to install or run:
 "Flight" in the panel runs steps 1 to 4; the "Flight" script action does the
 same from the Plugins dialog or the Speed Dial.
 
-Threading: the Script worker (execute) owns the panel, the HTTP call and the
-preset edits. on_message runs on the UI thread and only does what must happen
-there (export the project copy, read the project path) before handing work to
-the worker through a queue.
+Threading: one worker owns the panel, the HTTP call and the preset edits.
+When Orca starts, on_load docks the panel and starts that worker as a thread of
+the plugin's own (Settings > "Open Aviator when Orca starts", on by default;
+Orca asks once to let the plugin start threads). Pressed from the Plugins
+dialog, the Script worker (execute) is that worker instead. on_message runs on
+the UI thread and only does what must happen there (export the project copy,
+read the project path) before handing work to the worker through a queue.
 """
 
 from __future__ import annotations
@@ -73,7 +76,7 @@ try:
 except ImportError:  # imported by the offline tests
     orca = None
 
-PLUGIN_VERSION = "0.7.1"
+PLUGIN_VERSION = "0.8.0"
 PROMPT_VERSION = "aviator 0.4"  # 0.4: analysis first, a full plan across every area, preferences only when set
 
 API_DEFAULT = "https://api.anthropic.com"
@@ -2246,6 +2249,17 @@ def _stored_for(plugin_file, root):
     return stored_settings(root, plugin_key=plugin_key_for(plugin_file))[1] or {}
 
 
+def open_at_start(c):
+    """Settings > "Open Aviator when Orca starts": on unless turned off."""
+    return not (isinstance(c, dict) and c.get("openAtStart") is False)
+
+
+def saved_open_at_start(plugin_file, root=None):
+    """The open-at-start choice saved in Settings, read at load: only then is threading asked for."""
+    root = read_plugin_config(plugin_file) if root is None else root
+    return open_at_start(_stored_for(plugin_file, root))
+
+
 def saved_library_dir(plugin_file, root=None):
     """The library folder saved in Settings, read at load time so Orca asks for that folder only."""
     root = read_plugin_config(plugin_file) if root is None else root
@@ -3175,6 +3189,10 @@ button.flight svg{width:20px;height:20px;fill:currentColor}
   <div class="hint" id="libhint">After you apply settings, a copy of the project with them embedded is saved here, with a note of what changed and why. Your own file is never changed. Leave blank for the default.</div>
   <label class="f" for="autosave">Save to the library after Apply</label>
   <select id="autosave"><option value="1">Yes</option><option value="0">No</option></select>
+  <h2>Startup</h2>
+  <label class="f" for="openstart">Open Aviator when Orca starts</label>
+  <select id="openstart"><option value="1">Yes</option><option value="0">No</option></select>
+  <div class="hint">The panel docks beside the 3D view by itself, so you never need the Plugins dialog. Close it to put it away until the next start; the run arrow in the Plugins dialog brings it back.</div>
   <h2>House rules</h2>
   <div class="hint">Your own preferences, enforced in code after the answer. Leave a field blank to turn it off. Safety checks (allowed settings, ranges, painted and flexi supports) always apply.</div>
   <div class="row" style="margin-top:6px"><select id="preset"></select><button id="usepreset">Fill in</button></div>
@@ -3335,7 +3353,7 @@ function fillCfg(){
   $('force').innerHTML=forceHtml(c.forceMeta);
   fillHouse(c.house, c.flexi);
   $('target').innerHTML='<option value="">Keep the project\'s printer</option>'+c.printers.map(n=>'<option value="'+esc(n)+'">'+esc(n)+'</option>').join(''); $('target').value=c.target||'';
-  $('libdir').value=c.libraryDir||''; $('libdir').placeholder=c.libraryDefault||''; $('autosave').value=c.autoSave===false?'0':'1';
+  $('libdir').value=c.libraryDir||''; $('libdir').placeholder=c.libraryDefault||''; $('autosave').value=c.autoSave===false?'0':'1'; $('openstart').value=c.openAtStart===false?'0':'1';
 }
 const HK=['infill','pattern','minLayer','primeVolume','ribLength','towerBrim','brimGap','primeTower','idleTemp','supports'];
 function forceHtml(meta){
@@ -3383,7 +3401,7 @@ $('gear').onclick=()=>showCfg($('cfg').hidden);
 $('back').onclick=()=>showCfg(false);
 $('save').onclick=()=>{
   const house=readHouse();
-  send('save_settings',{provider:prov,key:$('key').value.trim(),model:chosenModel(),target:$('target').value,libraryDir:$('libdir').value.trim(),autoSave:$('autosave').value!=='0',house:house,flexi:$('flexi').value.split('\n').map(s=>s.trim()).filter(Boolean)});
+  send('save_settings',{provider:prov,key:$('key').value.trim(),model:chosenModel(),target:$('target').value,libraryDir:$('libdir').value.trim(),autoSave:$('autosave').value!=='0',openAtStart:$('openstart').value!=='0',house:house,flexi:$('flexi').value.split('\n').map(s=>s.trim()).filter(Boolean)});
   $('key').value='';
 };
 $('test').onclick=()=>{ send('test',{provider:prov,key:$('key').value.trim(),model:chosenModel()}); $('cfgstatus').className='status'; $('cfgstatus').textContent='Testing...'; };
@@ -3475,6 +3493,38 @@ if orca is not None:
             global _AVIATOR
             _AVIATOR = self
             self._migrate()
+            self._open_at_start()
+
+        def _open_at_start(self):
+            """Dock the panel as Orca starts and serve it from a thread of the plugin's own, so
+            nobody has to open the Plugins dialog. Orca places the pane once the main window is on
+            screen. If the thread cannot start (Orca refused it), the panel is closed again and the
+            run arrow in the Plugins dialog opens it as before."""
+            if not open_at_start(self._cfg()) or (self.panel is not None and self.panel.is_open()):
+                return False
+            try:
+                import threading
+                create = orca.host.ui.create_dock_panel
+                q = queue.Queue()
+                self._setup(q)
+                self._auto_fly = False
+                self.panel = create(html=PAGE, title="Aviator", width=380, height=640,
+                                    on_message=self._on_message, on_close=self._on_close, dock="right")
+            except Exception:
+                self._q, self.panel = None, None
+                return False
+            try:
+                t = threading.Thread(target=self._serve, args=(q,), name="Aviator panel", daemon=True)
+                t.start()
+            except Exception:
+                panel, self._q, self.panel = self.panel, None, None
+                try:
+                    panel.close()
+                except Exception:
+                    pass
+                return False
+            self._thread = t
+            return True
 
         def _migrate(self):
             """First load after the rename: copy the settings saved under the old name (house rules,
@@ -3495,6 +3545,8 @@ if orca is not None:
             global _AVIATOR
             if _AVIATOR is self:
                 _AVIATOR = None
+            if self._q is not None:      # let the panel's worker finish (Orca closes the pane itself)
+                self._q.put({"cmd": "close"})
 
         # ---- config -----------------------------------------------------------
         def _cfg(self):
@@ -3528,7 +3580,7 @@ if orca is not None:
                     "model": self._model(c, prov),
                     "models": [{"id": i, "label": m["label"]} for i, m in PROVIDERS[prov]["models"].items()],
                     "libraryDir": str(c.get("libraryDir") or ""), "libraryDefault": library_dir({}),
-                    "autoSave": c.get("autoSave") is not False,
+                    "autoSave": c.get("autoSave") is not False, "openAtStart": open_at_start(c),
                     **house_view(c)}
 
         # ---- state pushed to the page ------------------------------------------
@@ -3570,6 +3622,17 @@ if orca is not None:
             try:
                 self.panel = orca.host.ui.create_dock_panel(html=PAGE, title="Aviator", width=380, height=640,
                                                             on_message=self._on_message, on_close=self._on_close, dock="right")
+            except Exception as e:
+                if self._q is q:
+                    self._q = None
+                self.panel = None
+                return orca.ExecutionResult.failure(orca.PluginResult.RecoverableError, f"Aviator failed: {e}")
+            return self._serve(q)
+
+        def _serve(self, q):
+            """The panel's worker loop: the Script worker's when opened from the Plugins dialog, the
+            plugin's own thread when opened as Orca starts. Returns when the panel closes."""
+            try:
                 while True:
                     msg = q.get()
                     if self._cancelled or msg.get("cmd") == "close":
@@ -3584,7 +3647,7 @@ if orca is not None:
             finally:
                 if self._q is q:
                     self._q = None
-                self.panel = None
+                    self.panel = None
 
         def _setup(self, q):
             """Fresh state for one panel session (also used by the offline tests)."""
@@ -4060,8 +4123,13 @@ if orca is not None:
                 c["libraryDir"] = str(msg.get("libraryDir") or "").strip()
             if "autoSave" in msg:
                 c["autoSave"] = bool(msg.get("autoSave"))
+            start_was = open_at_start(c)
+            if "openAtStart" in msg:
+                c["openAtStart"] = bool(msg.get("openAtStart"))
             ok = self.save_config(json.dumps(c))
             done = "Saved." + (f" The first time you use {PROVIDERS[now]['label']}, Orca asks once to let the plugin reach {_host_name(now)}." if now != was else "")
+            if ok and open_at_start(c) and not start_was:
+                done += " Aviator opens by itself from the next time Orca starts (Orca asks once to let it run in the background)."
             if ok and self._lib(c) != lib_was:
                 done += " Orca asks once to let the plugin use the new library folder."
                 self._records = []
@@ -4120,7 +4188,10 @@ if orca is not None:
             global _LEGACY_CFG
             root = read_plugin_config(__file__)
             _LEGACY_CFG = legacy_settings(root, plugin_key_for(__file__))
+            # Threading: only with "Open Aviator when Orca starts" on, for the thread that serves the
+            # panel docked at startup (the Plugins dialog's run arrow uses Orca's own worker instead).
+            extra = {"threading": True} if saved_open_at_start(__file__, root) else {}
             request_permissions(orca.request_permissions, network=[PROVIDERS[saved_provider(__file__, root)]["host"]],
-                                **library_permissions(saved_library_dir(__file__, root)))
+                                **library_permissions(saved_library_dir(__file__, root)), **extra)
             orca.register_capability(Aviator)
             orca.register_capability(FlightAction)
