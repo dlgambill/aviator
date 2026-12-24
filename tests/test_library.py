@@ -162,10 +162,10 @@ def test_library_permissions_cover_every_library_read_and_write(tmp_path):
 
 
 def test_library_permissions_on_a_windows_path():
-    """Danny's folder: Orca on Windows takes either separator, so "C:\\...\\Aviator Library/*"
+    """A Windows library folder: Orca on Windows takes either separator, so "C:\\...\\Aviator Library/*"
     is a tree grant there (its filename is "*" and its parent is absolute)."""
     import ntpath
-    lib = r"C:\Users\Danny\Documents\Aviator Library"
+    lib = r"C:\Users\Maker\Documents\Aviator Library"
     real_abspath = A.os.path.abspath
     try:
         A.os.path.abspath = ntpath.abspath
