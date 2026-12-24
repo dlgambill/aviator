@@ -49,6 +49,8 @@ You get a settings sheet: the full plan, each setting with its current value, th
 
 Flight is also a script action, so you can start it from the Plugins dialog or a Speed Dial button.
 
+**Opens with OrcaSlicer.** The Aviator panel docks beside the 3D view by itself every time OrcaSlicer starts, so you never need the Plugins dialog. The first start after installing (or updating to 0.8.0), OrcaSlicer asks once to let Aviator start threads: say Yes, since the panel runs in a thread of its own when it opens at startup. Close the panel to put it away until the next start; the run arrow next to **Aviator** in the Plugins dialog brings it back. To turn this off, set **Open Aviator when Orca starts** to No in Settings.
+
 **Target printer (optional).** By default Aviator works with whatever printer the project is set up for. If you pick a **Target printer** in Settings and a project was set up for a different one, Flight first converts a copy for your printer, keeping the designer's colors, walls, infill, supports and prime tower while taking your printer's speeds and temperatures. The first time, OrcaSlicer switches printers once so Aviator can save a template for it.
 
 ## The optimized library
