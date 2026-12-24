@@ -9,7 +9,6 @@ Aviator is a free plugin for OrcaSlicer. Open a model, press **Flight**, and the
 <!-- SCREENSHOT SLOT 01: docs/screenshots/01-hero.png
 ![Aviator docked beside OrcaSlicer's 3D view, showing a finished settings sheet](docs/screenshots/01-hero.png)
 -->
-> 📷 **Screenshot to come:** Aviator docked beside OrcaSlicer's 3D view with a finished settings sheet.
 
 - **One file, nothing else to install.** The plugin is a single Python file that runs inside OrcaSlicer, using only Python's standard library.
 - **Your key, your account.** Aviator has no server and collects nothing. It talks only to the AI provider you choose.
@@ -42,7 +41,7 @@ That's it. Out of the box there are no house rules, so the AI decides every sett
 ## Requirements
 
 - **OrcaSlicer 2.5.4 or newer** on Windows, macOS or Linux. Aviator uses OrcaSlicer's Python plugin system, which first shipped in 2.5; 2.5.4 is the version it is tested on.
-- **An API key** for Claude (Anthropic), Gemini (Google) or OpenAI. Each flight is a paid call billed by your provider; the one measured so far cost about $0.06 with Claude Opus 5.6 (see [Cost](#cost)).
+- **An API key** for Claude (Anthropic), Gemini (Google) or OpenAI. Each flight is a paid call billed by your provider; measured flights with Claude Opus 5.6 cost $0.06 to $0.10 (see [Cost](#cost)).
 - Using **Snapmaker Orca, Bambu Studio, Flash Studio (Orca-Flashforge) or OrcaSlicer before 2.5?** The plugin cannot load there. Use the [companion](#aviator-for-other-slicers-the-companion) instead.
 
 ## Install
@@ -60,7 +59,6 @@ That's it. Out of the box there are no house rules, so the AI decides every sett
    <!-- SCREENSHOT SLOT 03: docs/screenshots/03-permissions.png
    ![OrcaSlicer asking to allow Aviator's network host and library folder](docs/screenshots/03-permissions.png)
    -->
-   > 📷 **Screenshot to come:** OrcaSlicer's permission prompt for Aviator.
 
 4. The Aviator panel docks beside the 3D view. From now on it opens by itself every time OrcaSlicer starts, so you never need the Plugins dialog again. Close the panel to put it away until the next start; the run arrow ▷ next to **Aviator** in the Plugins dialog brings it back. To stop it opening at start, set **Open Aviator when Orca starts** to **No** in Settings.
 
@@ -228,13 +226,20 @@ When a preset leaves a value out, Aviator assumes a conservative one (a 0.4 mm n
 
 **Aviator is free. The AI is not.** Each flight is a paid call to the provider you chose, billed to your own account by that provider. Aviator never sees your bill and takes no cut.
 
-**What we have measured:** about **$0.06 per flight** with Claude Opus 5.6, on two real multi-part models during testing (an earlier 0.6 build). That is the only figure measured so far. Your cost will differ with the model you pick, the file (more parts and detail mean a longer brief), and the version (0.7 and later ask the AI for a fuller plan, which can mean a longer answer).
+**What we have measured**, all with Claude Opus 5.6, the most expensive Claude model Aviator offers:
+
+| Model flown | Aviator version | Settings changed | Cost of the flight |
+| --- | --- | --- | --- |
+| Two multi-part dragon models (two flights) | 0.6.3 | not recorded | about $0.06 each |
+| OrcaSlicer's built-in 3DBenchy | 0.8.0 | 19 | $0.10 |
+
+These three flights are the only costs measured so far. Yours will differ with the model you pick, the file (more parts and detail mean a longer brief) and the version (0.7 and later ask the AI for a fuller plan, which can mean a longer answer).
 
 **Prices per million tokens**, from each provider's own pricing page on 2026-12-24 (input / output, US dollars). Check the provider's page before you rely on them; providers change prices.
 
 | Model in Aviator | Input | Output | Compared with the measured Opus flight |
 | --- | --- | --- | --- |
-| Claude Opus 5.6 (most thorough) | $4 | $20 | measured, about $0.06 |
+| Claude Opus 5.6 (most thorough) | $4 | $20 | measured, $0.06 to $0.10 |
 | Claude Sonnet 5.5 (default) / Sonnet 5.6 | $2 | $10 | half the token price, so expect about half (not measured) |
 | Claude Haiku 5.5 (cheapest) | $0.10 | $0.50 | one fortieth of the token price (not measured) |
 | GPT-6.3 Astra (most thorough) | $8 | $40 | not measured |
@@ -283,7 +288,7 @@ Where things are stored, all on your computer:
 
 Honest status for the beta:
 
-- **Tested live:** the plugin in OrcaSlicer 2.5.4 on Windows with Claude: install, activation and permission prompts, and Flight with a live key on real models. Apply, the library and the panel opening at start are being checked in the same setup now.
+- **Tested live:** the plugin in OrcaSlicer 2.5.4 on Windows with Claude: install and activation, **Test key**, Flight with a live key on real models, Apply, saving to the library, the "already optimized" notice on a model flown before, and the panel docking on its own when OrcaSlicer starts. The screenshots in this README come from those runs.
 - **Tested with mocked responses only:** Gemini and OpenAI. The requests follow each provider's documented API, but they have not yet been run with a live key. Reports welcome.
 - **Not yet tested:** the plugin on macOS and Linux, OrcaSlicer versions other than 2.5.4.
 - **Companion:** tested on Windows, where it found Snapmaker Orca, Bambu Studio, Flash Studio and OrcaSlicer, and its optimized copies opened and sliced in OrcaSlicer 2.4.2 and Snapmaker Orca 2.4.2. Not yet tested on macOS or Linux.
@@ -305,7 +310,6 @@ It uses the same measurements, AI prompt, providers, safety rules, house rules a
 <!-- SCREENSHOT SLOT 11: docs/screenshots/11-companion.png
 ![The Aviator companion window with a settings sheet](docs/screenshots/11-companion.png)
 -->
-> 📷 **Screenshot to come:** the companion window with a settings sheet.
 
 ### What you need
 
