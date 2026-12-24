@@ -39,10 +39,10 @@ def test_new_install_has_no_preferences():
     assert applied(p, "sparse_infill_density") == "20%" and applied(p, "layer_height") == "0.12"   # the AI's word stands
 
 
-def test_existing_03_install_keeps_its_behavior():
-    # Saved by 0.3 without house rules: 0.3's defaults.
+def test_existing_03_install_gets_no_fixed_rules():
+    # Saved by 0.3 without house rules: since 0.7 nothing is fixed - the AI decides from its analysis.
     rules = A.rules_for_config({"api_key": "sk-ant-x", "model": "claude-sonnet-5-5"})
-    assert (rules["infill"], rules["pattern"], rules["minLayer"], rules["brimGap"]) == ("12%", "gyroid", 0.16, 0.2)
+    assert (rules["infill"], rules["pattern"], rules["minLayer"], rules["brimGap"]) == (None, None, None, None)
     # Saved by 0.3 with house rules: exactly what was saved; the new preferences are off.
     saved = {"house": {"infill": "15", "pattern": "grid", "minLayer": "", "primeVolume": "", "ribLength": "", "towerBrim": "", "brimGap": "0.3"}}
     rules = A.rules_for_config(saved)
@@ -61,7 +61,8 @@ def test_farm_preset_fits_together():
 
 
 def test_bad_preference_falls_back_or_turns_off():
-    assert A.house_conf({"infill": "250"})["infillPct"] == 12          # out of range: the base value
+    assert A.house_conf({"infill": "250"}, A.PREFS_LEGACY)["infillPct"] == 12   # out of range: the base value
+    assert A.house_conf({"infill": "250"})["infillPct"] is None        # default base is off: off
     assert R(infill="250")["infillPct"] is None                        # base is off: off
     assert R(pattern="wiggly")["pattern"] is None
     assert R(idleTemp="999")["idleTemp"] is None and R(idleTemp="220")["idleTemp"] == 220
@@ -191,5 +192,5 @@ def test_flexi_marked_no_supports_turns_painted_supports_off():
 
 def test_prompt_states_only_the_preferences_that_are_on():
     sysp = A.model_system(R())
-    assert "infill is yours to choose" in sysp and "never below" not in sysp and "prime tower" not in sysp.lower().split("these keys")[0]
+    assert "USER PREFERENCES: none" in sysp and "never below" not in sysp and "prime tower" not in sysp.lower().split("these keys")[0]
     assert "fixed for every file" not in sysp and "Parked heads" not in sysp

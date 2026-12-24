@@ -63,7 +63,7 @@ CUBE_M = [0, 2, 0, -2, 0, 0, 0, 0, 2, 5, -3, 7]
 CUBE_EXPECTED = {
     "minx": -15.0, "miny": -3.0, "minz": 3.0, "maxx": 5.0, "maxy": 17.0, "maxz": 27.0,
     "area": 2400.0, "volume": 8000.0, "steep": 0.0, "flat": 400.0, "flatBed": 0.0,
-    "mild": 0.0, "upFlat": 400.0, "tris": 13,
+    "mild": 0.0, "upFlat": 400.0, "shallow": 0.0, "tris": 13,
 }
 
 # Old numpy facts_3mf() for sample_3mf(), minus the timing and byte count.
@@ -73,6 +73,8 @@ SAMPLE_EXPECTED = {
     "volume_cm3": 33.6, "area_cm2": 55.8, "solid_g_pla": 41.7,
     "overhang": {"steep_pct": 23.6, "flat_unsupported_pct": 1.5, "mild_pct": 24.8,
                  "bed_contact_cm2": 0.0, "bed_contact_pct_of_footprint": 0.0, "floating_instances": 1},
+    "surface": {"top_flat_pct": 1.6, "shallow_slope_pct": 13.0},
+    "detail": {"tris_per_cm2": 67.7, "surface_to_volume": 0.17, "skin_share_pct": 19.9, "smallest_part_mm": 10.0},
     "tallest": {"height_mm": 40.0, "base_mm": [40.0, 40.0], "aspect": 1.0, "rootId": "1"},
     "paint": {"colors": 3, "painted_tris": 116, "painted_pct": 3.1},
     "support_paint": {"painted_tris": 6},
