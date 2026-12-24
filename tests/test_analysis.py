@@ -82,3 +82,43 @@ def test_shallow_slope_is_measured():
     assert s["shallow"] > 0 and s["upFlat"] == 0
     flat = A.measure({"verts": [(0, 0, 0), (10, 0, 0), (0, 10, 0)], "tris": [(0, 1, 2)]}, A.IDENTITY)
     assert flat["upFlat"] > 0 and flat["shallow"] == 0
+
+
+# ---- 0.7.2: rows that change nothing, and values in Orca's own form -------------------------
+def _plan(ps, rows):
+    return {r["key"]: r for r in A.plan_rows(dict(PS, **ps), rows, {"rules": A.rules_for_config({})})}
+
+
+def test_same_value_in_any_stored_shape_is_already_set():
+    rows = [{"key": "internal_solid_infill_speed", "value": "250 mm/s", "set": "250", "from": "250"}]
+    for cur in ("250", "250.0", ["250", "250"], "250,250", ["250", "nil"], ["250.000000"]):
+        p = _plan({"internal_solid_infill_speed": cur}, rows)["internal_solid_infill_speed"]
+        assert p["status"] == "same", (cur, p)
+    p = _plan({"internal_solid_infill_speed": ["250", "200"]}, rows)["internal_solid_infill_speed"]
+    assert p["status"] == "apply"          # one extruder differs: still a change
+
+
+def test_arc_fitting_compared_and_written_in_the_projects_form():
+    off = [{"key": "enable_arc_fitting", "value": "off", "set": "0", "from": "disabled"}]
+    on = [{"key": "enable_arc_fitting", "value": "on", "set": "1"}]
+    # OrcaSlicer 2.5: an enum.
+    assert _plan({"enable_arc_fitting": "disabled"}, off)["enable_arc_fitting"]["status"] == "same"
+    p = _plan({"enable_arc_fitting": "disabled"}, on)["enable_arc_fitting"]
+    assert p["status"] == "apply" and p["set"] == "enabled" and p["from"] == "disabled"
+    # Older slicers and forks: a bool.
+    assert _plan({"enable_arc_fitting": "0"}, off)["enable_arc_fitting"]["status"] == "same"
+    p = _plan({"enable_arc_fitting": "0"}, [{"key": "enable_arc_fitting", "value": "Enabled", "set": "enabled"}])["enable_arc_fitting"]
+    assert p["status"] == "apply" and p["set"] == "1"
+    p = _plan({"enable_arc_fitting": "0"}, [{"key": "enable_arc_fitting", "value": "sparse infill", "set": "sparse_infill"}])["enable_arc_fitting"]
+    assert p["status"] == "blocked" and "on/off" in p["reason"]
+
+
+def test_from_shows_orcas_current_value():
+    p = _plan({"outer_wall_speed": ["150"]}, [{"key": "outer_wall_speed", "value": "120", "set": "120", "from": "150 mm/s"}])["outer_wall_speed"]
+    assert p["status"] == "apply" and p["from"] == "150" and p["current"] == "150"
+
+
+def test_orca_254_choices_accepted():
+    assert A.normalize("sparse_infill_pattern", "rectilinear") == {"value": "rectilinear"}
+    assert A.normalize("sparse_infill_pattern", "tpmsd") == {"value": "tpmsd"}
+    assert A.normalize("seam_position", "aligned_back") == {"value": "aligned_back"}
