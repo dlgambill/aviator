@@ -435,3 +435,27 @@ def test_threading_is_asked_for_only_with_open_at_start(env, monkeypatch):
     env.mod.AviatorPlugin().register_capabilities()
     assert "threading" not in env.fake.permissions
     assert env.mod.open_at_start({}) and not env.mod.open_at_start({"openAtStart": False})
+
+
+def test_header_names_the_open_project_before_any_flight(env):
+    """The header said "Open a project, then press Flight." while a model sat on the plate,
+    because the name was only filled in by a Flight."""
+    page(env, "probe")
+    assert state(env)["project"]["name"] == "Ball"
+    env.fake.project["path"] = ""            # a model on a plate that was never saved
+    page(env, "probe")
+    assert state(env)["project"]["name"] == "Untitled project"
+
+
+def test_project_view_keeps_measured_plate_numbers():
+    spec = importlib.util.spec_from_file_location("aviator_pv", SRC)
+    A = importlib.util.module_from_spec(spec)
+    sys.modules["orca"] = None
+    try:
+        spec.loader.exec_module(A)
+    finally:
+        sys.modules.pop("orca", None)
+    known = {"name": "Ball", "plate": 2, "of": 3}
+    assert A.project_view("/m/Ball.3mf", known) is known
+    assert A.project_view("/m/Cube.3mf", known) == {"name": "Cube", "plate": None, "of": None}
+    assert A.project_view(None)["name"] == "Untitled project"

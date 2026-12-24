@@ -6,7 +6,7 @@
 # name = "Aviator"
 # description = "Press Flight to measure the plate, ask Claude, Gemini or OpenAI which settings it needs, apply the ones you tick, and keep an optimized copy in your library."
 # author = "Conduit Lab"
-# version = "0.8.1"
+# version = "0.8.2"
 # ///
 """Aviator - an OrcaSlicer 2.5 plugin.
 
@@ -76,7 +76,7 @@ try:
 except ImportError:  # imported by the offline tests
     orca = None
 
-PLUGIN_VERSION = "0.8.1"
+PLUGIN_VERSION = "0.8.2"
 PROMPT_VERSION = "aviator 0.4"  # 0.4: analysis first, a full plan across every area, preferences only when set
 
 API_DEFAULT = "https://api.anthropic.com"
@@ -1881,6 +1881,15 @@ def model_price(model, provider="anthropic", day=None):
         if day >= start:
             price = (i, o)
     return price
+
+
+def project_view(path, known=None):
+    """The panel header for the open project before any Flight: its name ("Untitled project" when
+    it has never been saved), keeping the plate numbers a Flight measured for the same project."""
+    name = os.path.splitext(os.path.basename(path))[0] if path else "Untitled project"
+    if known and known.get("name") == name:
+        return known
+    return {"name": name, "plate": None, "of": None}
 
 
 def estimate_cost(model, usage, provider="anthropic", day=None):
@@ -3836,10 +3845,13 @@ if orca is not None:
                 model = orca.host.model()
                 if not model.object_count():
                     self._state["repeat"] = None
+                    self._state["project"] = None
                     self._push()
                     return
                 plater = orca.host.plater()
                 path = plater.project_path()
+                self._state["project"] = project_view(path, self._state.get("project"))
+                self._push()
                 self._read_printers()
                 probe = os.path.join(self._work, "probe.3mf")
                 plater.export_3mf_copy(probe)
