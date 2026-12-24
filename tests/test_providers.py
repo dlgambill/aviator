@@ -293,7 +293,10 @@ def test_cost_estimates():
     u = {"input_tokens": 1_000_000, "output_tokens": 100_000}
     assert A.estimate_cost("claude-sonnet-5-5", u) == 3.0
     assert A.estimate_cost("gpt-6.2-sol", u, "openai") == 3.0
-    assert A.estimate_cost("gemini-3.8-flash", u, "gemini") is None            # price unknown: no line rather than a guess
+    assert A.estimate_cost("gemini-3.8-flash", u, "gemini", "2026-12-31") == 1.125
+    assert A.estimate_cost("gemini-3.8-flash", u, "gemini", "2027-01-01") == 2.25   # Google's announced rise
+    assert A.estimate_cost("gemini-3.5-flash-lite", u, "gemini") == 0.55
+    assert A.estimate_cost("gemini-4-argon", u, "gemini") is None              # no listed price: no line rather than a guess
     assert A.estimate_cost("my-fine-tune", u, "openai") is None
 
 
