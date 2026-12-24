@@ -6,7 +6,7 @@
 # name = "Aviator"
 # description = "Press Flight to measure the plate, ask Claude, Gemini or OpenAI which settings it needs, apply the ones you tick, and keep an optimized copy in your library."
 # author = "Conduit Lab"
-# version = "0.8.0"
+# version = "0.8.1"
 # ///
 """Aviator - an OrcaSlicer 2.5 plugin.
 
@@ -76,7 +76,7 @@ try:
 except ImportError:  # imported by the offline tests
     orca = None
 
-PLUGIN_VERSION = "0.8.0"
+PLUGIN_VERSION = "0.8.1"
 PROMPT_VERSION = "aviator 0.4"  # 0.4: analysis first, a full plan across every area, preferences only when set
 
 API_DEFAULT = "https://api.anthropic.com"
@@ -86,8 +86,10 @@ CACHE_MAX = 60
 MAX_SETTINGS = 36  # rows one answer may hold: a full plan across every decision area
 MAX_OUTPUT_TOKENS = 16000  # room for the model's own reasoning; only what is used is billed
 
-# Provider menus. Prices are USD per million tokens (input, output); only used for
-# the cost line, shown as an estimate. None = no estimate shown.
+# Provider menus. Prices are USD per million tokens (input, output), standard paid tier, as each
+# provider's own pricing page listed them on 2026-12-24; only used for the cost line, shown as an
+# estimate. None = the provider lists no price, so no estimate is shown rather than a guess.
+# "later": [(first day "YYYY-MM-DD", in, out), ...] - a price change the provider has announced.
 PROVIDERS = {
     "anthropic": {
         "label": "Claude (Anthropic)", "short": "Anthropic", "host": "https://api.anthropic.com",
@@ -105,8 +107,9 @@ PROVIDERS = {
         "env": ("GEMINI_API_KEY", "GOOGLE_API_KEY"), "placeholder": "AIza...",
         "default": "gemini-3.8-flash",
         "models": {
-            "gemini-3.8-flash": {"label": "Gemini 3.8 Flash (recommended)", "in": None, "out": None},
-            "gemini-3.5-flash-lite": {"label": "Gemini 3.5 Flash-Lite (cheapest)", "in": None, "out": None},
+            "gemini-3.8-flash": {"label": "Gemini 3.8 Flash (recommended)", "in": 0.75, "out": 3.75,
+                                 "later": [("2027-01-01", 1.5, 7.5)]},
+            "gemini-3.5-flash-lite": {"label": "Gemini 3.5 Flash-Lite (cheapest)", "in": 0.3, "out": 2.5},
             "gemini-4-argon": {"label": "Gemini 4 Argon (most thorough)", "in": None, "out": None},
         },
     },
@@ -1866,11 +1869,25 @@ def model_label(provider, model):
     return m["label"].split(" (")[0] if m else model
 
 
-def estimate_cost(model, usage, provider="anthropic"):
+def model_price(model, provider="anthropic", day=None):
+    """(input, output) USD per million tokens on `day` ("YYYY-MM-DD", default today, local
+    time), or None when the provider lists no price for this model."""
     p = model_info(provider, model)
-    if not p or not usage or p.get("in") is None or p.get("out") is None:
+    if not p or p.get("in") is None or p.get("out") is None:
         return None
-    return round(((usage.get("input_tokens") or 0) * p["in"] + (usage.get("output_tokens") or 0) * p["out"]) / 1e6, 4)
+    day = day or time.strftime("%Y-%m-%d")
+    price = (p["in"], p["out"])
+    for start, i, o in sorted(p.get("later") or []):
+        if day >= start:
+            price = (i, o)
+    return price
+
+
+def estimate_cost(model, usage, provider="anthropic", day=None):
+    price = model_price(model, provider, day)
+    if price is None or not usage:
+        return None
+    return round(((usage.get("input_tokens") or 0) * price[0] + (usage.get("output_tokens") or 0) * price[1]) / 1e6, 4)
 
 
 class AIError(RuntimeError):

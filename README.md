@@ -282,7 +282,7 @@ Sources: [Claude pricing](https://platform.claude.com/docs/en/about-claude/prici
 | A model already in your library: **Reuse its settings** or **Open saved copy** | No |
 | Opening Aviator, Settings, **Apply**, the library list | No |
 
-**Estimates in the panel.** After a flight the panel shows an estimated cost for Claude and OpenAI models, worked out from the token counts the provider reports and Aviator's built-in price table. It shows none for Gemini or for a model name you typed yourself, rather than guess. Your provider's usage page is the real bill.
+**Estimates in the panel.** After a flight the panel shows an estimated cost, worked out from the token counts the provider reports and the prices in the table above, built into Aviator. For Gemini 3.8 Flash it switches to Google's higher price on 2027-01-01 by your computer's date. It shows none for Gemini 4 Argon (no price listed) or a model name you typed yourself, rather than guess. Built-in prices go out of date when a provider changes them; your provider's usage page is the real bill.
 
 **Set a spending limit** so a mistake can never cost more than you chose:
 
