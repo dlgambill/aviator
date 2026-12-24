@@ -194,7 +194,8 @@ def test_registers_flight_action_and_library_permissions(env):
     assert p["network"] == ["https://api.anthropic.com"]
     lib = env.mod.library_dir({})
     assert p["fs_read"] == [lib + "/*"] and p["fs_readwrite"] == [lib + "/*"]
-    assert set(p) <= {"network", "fs_read", "fs_readwrite"}          # OrcaSlicer 2.5.4's keywords
+    assert set(p) <= {"network", "fs_read", "fs_readwrite", "threading"}   # OrcaSlicer 2.5.4's keywords
+    assert p["threading"] is True        # "Open Aviator when Orca starts" is on by default
 
 
 def test_flight_asks_then_apply_saves_an_optimized_copy(env):
@@ -331,3 +332,106 @@ def test_flight_script_action_flies_the_open_panel(env):
     assert res[0] == "success" and any(m.get("type") == "flight" for m in env.panel.sent)
     answer_posts(env)
     assert env.calls == ["claude-sonnet-5-5"] and state(env)["result"]
+
+
+# ---- open with Orca -------------------------------------------------------------------------
+class DockPanel(Panel):
+    def __init__(self, on_message, on_close):
+        super().__init__()
+        self.on_message, self.on_close, self.open = on_message, on_close, True
+
+    def is_open(self):
+        return self.open
+
+    def close(self):
+        self.open = False
+        self.on_close()
+
+
+def _with_ui(e):
+    made = []
+
+    def create_dock_panel(html, title, width, height, on_message, on_close, dock):
+        made.append(DockPanel(on_message, on_close))
+        return made[-1]
+    e.fake.module.host.ui = types.SimpleNamespace(create_dock_panel=create_dock_panel)
+    return made
+
+
+def _fresh(e):
+    """A capability as Orca makes it, with the saved settings of env's."""
+    adv = e.mod.Aviator()
+    adv.save_config(e.adv.get_config())
+    return adv
+
+
+def test_on_load_docks_the_panel_and_serves_it_from_a_thread(env):
+    made = _with_ui(env)
+    adv = _fresh(env)
+    adv.on_load()
+    assert len(made) == 1 and adv.panel is made[0]
+    t = adv._thread
+    assert t.is_alive() and t.daemon
+    made[0].on_message({"cmd": "hello"})                     # the page loads: the worker reads the library
+    assert any(m.get("type") == "state" for m in made[0].sent)
+    assert env.mod.FlightAction().execute() == ("success", "Flight started in the panel.")
+    assert adv.execute() == ("success", "Aviator is already open.")    # the run arrow just shows it
+    made[0].close()                                          # closing the pane ends the thread
+    t.join(5)
+    assert not t.is_alive() and adv.panel is None and adv._q is None
+
+
+def test_unload_ends_the_startup_thread(env):
+    _with_ui(env)
+    adv = _fresh(env)
+    adv.on_load()
+    t = adv._thread
+    adv.on_unload()
+    t.join(5)
+    assert not t.is_alive()
+
+
+def test_open_at_start_off_leaves_it_to_the_plugins_dialog(env):
+    made = _with_ui(env)
+    adv = _fresh(env)
+    c = json.loads(adv.get_config())
+    c["openAtStart"] = False
+    adv.save_config(json.dumps(c))
+    adv.on_load()
+    assert made == [] and adv.panel is None
+
+
+def test_refused_thread_closes_the_panel_again(env, monkeypatch):
+    made = _with_ui(env)
+    import threading
+
+    def refuse(self):
+        raise RuntimeError("audit permission required")
+    monkeypatch.setattr(threading.Thread, "start", refuse)
+    adv = _fresh(env)
+    assert adv._open_at_start() is False
+    assert len(made) == 1 and not made[0].open and adv.panel is None and adv._q is None
+
+
+def test_no_dock_panel_api_is_not_an_error(env):
+    adv = _fresh(env)                     # the fake orca without host.ui, like an older Orca
+    adv.on_load()
+    assert adv.panel is None
+
+
+def test_save_settings_stores_open_at_start(env):
+    base = {"provider": "anthropic", "key": "", "model": "claude-sonnet-5-5", "house": {}, "flexi": []}
+    page(env, "save_settings", **base, openAtStart=False)
+    assert json.loads(env.adv.get_config())["openAtStart"] is False
+    assert state(env)["settings"]["openAtStart"] is False
+    page(env, "save_settings", **base, openAtStart=True)
+    assert json.loads(env.adv.get_config())["openAtStart"] is True
+    assert any("next time Orca starts" in (m.get("message") or "") for m in env.panel.sent if m.get("type") == "cfg")
+
+
+def test_threading_is_asked_for_only_with_open_at_start(env, monkeypatch):
+    monkeypatch.setattr(env.mod, "saved_open_at_start", lambda f, root=None: False)
+    env.fake.permissions.clear()
+    env.mod.AviatorPlugin().register_capabilities()
+    assert "threading" not in env.fake.permissions
+    assert env.mod.open_at_start({}) and not env.mod.open_at_start({"openAtStart": False})
