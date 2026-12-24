@@ -33,7 +33,7 @@ Aviator is a free plugin for OrcaSlicer. Open a model, press **Flight**, and the
 
 1. **Get an API key** from Anthropic, Google or OpenAI ([how](#get-an-api-key)). Anthropic and OpenAI need a few dollars of prepaid credit; Google has a free tier.
 2. **Download `aviator.py`** from the [Releases page](../../releases). Keep the file name exactly `aviator.py`.
-3. **Install it in OrcaSlicer 2.5.4 or newer:** main menu, **Plugins**, the arrow next to **Browse plugins**, **Install local plugin**, pick `aviator.py`, tick **Activate**, and allow the permission prompts ([details](#install)).
+3. **Install it in OrcaSlicer 2.5.4 or newer:** main menu, **Plugins**, the arrow next to **Install plugin**, **Install local plugin**, pick `aviator.py`, tick **Activate**, and allow the permission prompts ([details](#install)).
 4. **Paste your key:** in the Aviator panel, open **Settings**, choose your provider, paste the key, press **Test key**, then **Save**.
 5. **Open a model and press Flight.** Read the sheet, untick anything you don't want, press **Apply**.
 
@@ -48,12 +48,9 @@ That's it. Out of the box there are no house rules, so the AI decides every sett
 ## Install
 
 1. Download `aviator.py` from the [Releases page](../../releases) (or [build it yourself](#building-a-package)). **Keep the file name `aviator.py`.** OrcaSlicer ties the plugin's saved settings and permissions to the file name, so a renamed copy starts from scratch.
-2. In OrcaSlicer, open the main menu and choose **Plugins**. Use the arrow next to **Browse plugins**, choose **Install local plugin**, and select `aviator.py`.
+2. In OrcaSlicer, open the main menu and choose **Plugins**. Use the arrow next to **Install plugin**, choose **Install local plugin**, and select `aviator.py`.
 
-   <!-- SCREENSHOT SLOT 02: docs/screenshots/02-install-local-plugin.png
    ![OrcaSlicer's Plugins dialog with the Install local plugin menu open](docs/screenshots/02-install-local-plugin.png)
-   -->
-   > 📷 **Screenshot to come:** the Plugins dialog with **Install local plugin** highlighted.
 
 3. Tick **Activate**. OrcaSlicer asks once to allow what Aviator needs, and it asks for nothing else:
    - **Network access to your AI provider's API**, the only place Aviator connects to (api.anthropic.com until you pick another provider);
@@ -111,10 +108,7 @@ You can set a monthly limit for the whole account on the [Limits page](https://p
 4. Press **Test key**. Aviator sends a one-word request and tells you whether the key works.
 5. Choose a **Model** (the recommended one is selected for you) and press **Save** at the bottom.
 
-<!-- SCREENSHOT SLOT 04: docs/screenshots/04-settings-key.png
 ![Aviator Settings with provider, a masked API key, Test key and Model](docs/screenshots/04-settings-key.png)
--->
-> 📷 **Screenshot to come:** Settings with the provider, a masked key and a successful **Test key**.
 
 The first time you use a provider you have not used before, OrcaSlicer asks once to let Aviator reach that provider's host. Allow it, then press **Fly again with a fresh answer**.
 
@@ -171,10 +165,7 @@ Each one is off while blank.
 | **Settings fixed for every file** | Pin individual settings, such as layer height, seam position, ironing, walls, top and bottom layers, support type, support top gap, brim type or speeds. |
 | **Flexi designers** | Models by these designers keep their support settings. |
 
-<!-- SCREENSHOT SLOT 08: docs/screenshots/08-house-rules.png
 ![The House rules section of Aviator's Settings, blank, with the preset menu](docs/screenshots/08-house-rules.png)
--->
-> 📷 **Screenshot to come:** the **House rules** section, blank (AI free choice), with the preset menu.
 
 **Presets.** The menu above the rules fills in a ready-made set; nothing changes until you press **Save**:
 
@@ -195,10 +186,7 @@ Press **Flight** with a project open. The panel shows each step as it goes:
 5. **The AI analyzes, then decides.** It first works out what the object is, how it will be used, what matters most and what could make it fail. Then it decides every area from that analysis.
 6. **Check the answer.** Every suggestion passes the safety limits and your house rules, in code, before you see it.
 
-<!-- SCREENSHOT SLOT 05: docs/screenshots/05-flight-progress.png
 ![The Flight steps in progress in the Aviator panel](docs/screenshots/05-flight-progress.png)
--->
-> 📷 **Screenshot to come:** Flight in progress, with the steps ticking off.
 
 You get a **settings sheet**:
 
@@ -206,15 +194,9 @@ You get a **settings sheet**:
 - **The full plan**, one row per setting: current value, new value and a short reason. Settings that already match are listed as already set.
 - **Warnings and tips**: what to watch, and orientation advice.
 
-<!-- SCREENSHOT SLOT 06: docs/screenshots/06-analysis.png
 ![The Analysis section of a settings sheet](docs/screenshots/06-analysis.png)
--->
-> 📷 **Screenshot to come:** the **Analysis** block on a real model.
 
-<!-- SCREENSHOT SLOT 07: docs/screenshots/07-settings-sheet.png
 ![Settings sheet rows with from, to and reason, and the Apply button](docs/screenshots/07-settings-sheet.png)
--->
-> 📷 **Screenshot to come:** the settings rows with their reasons and the **Apply** button.
 
 Tick the rows you want and press **Apply**. They become normal unsaved edits to your active process and filament presets, so you can see them in OrcaSlicer, revert them, or save the preset. Then slice as usual.
 
@@ -238,15 +220,9 @@ When a preset leaves a value out, Aviator assumes a conservative one (a 0.4 mm n
 - Saving the same model for the same printer again replaces its copy. A different model never overwrites another one, or a file you put there yourself.
 - Turn off **Save to the library after Apply** in Settings to skip saving.
 
-<!-- SCREENSHOT SLOT 09: docs/screenshots/09-already-optimized.png
 ![The panel saying this model is already optimized, with Reuse its settings and Open saved copy](docs/screenshots/09-already-optimized.png)
--->
-> 📷 **Screenshot to come:** the "already in your library" notice with **Reuse its settings** and **Open saved copy**.
 
-<!-- SCREENSHOT SLOT 10: docs/screenshots/10-library.png
 ![The Library list at the bottom of the Aviator panel](docs/screenshots/10-library.png)
--->
-> 📷 **Screenshot to come:** the **Library** list.
 
 ## Cost
 
