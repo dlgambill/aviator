@@ -40,6 +40,13 @@ def sheet_lines(flight):
     if flight.get("repeat") and flight["source_kind"] != "library":
         r = flight["repeat"]
         L.append(f"In your library: {r['file']} ({r['printer'] or 'no printer'}, {r['saved_at']})")
+    an = res.get("analysis") or {}
+    if an.get("object") or an.get("use"):
+        L += ["", "Analysis: " + " - ".join(x for x in (an.get("object"), an.get("use")) if x)]
+    if an.get("priorities"):
+        L.append("  Priorities: " + "; ".join(an["priorities"]))
+    if an.get("risks"):
+        L.append("  Risks: " + "; ".join(an["risks"]))
     if res.get("summary"):
         L += ["", res["summary"]]
     groups = (("apply", "Changes"), ("same", "Already set"), ("blocked", "Not applied"), ("advice", "Set by hand"))

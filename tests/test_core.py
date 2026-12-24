@@ -33,7 +33,7 @@ def test_normalize_guardrail():
 def test_house_rules_infill_and_floor():
     rows = [{"key": "layer_height", "value": "0.12", "set": "0.12"}, {"key": "sparse_infill_density", "value": "20%", "set": "20%"},
             {"key": "brim_width", "value": "8", "set": "8"}]
-    plan = A.plan_rows(PS, rows, {"rules": A.house_conf({}), "flexi": {"flexi": False}, "supportPaint": 0, "structural": {"is": False}})
+    plan = A.plan_rows(PS, rows, {"rules": A.house_conf({}, A.PREFS_LEGACY), "flexi": {"flexi": False}, "supportPaint": 0, "structural": {"is": False}})
     by = {(r["key"], r["status"]) for r in plan}
     assert ("layer_height", "blocked") in by                   # 0.12 < 0.16 floor
     assert ("brim_width", "apply") in by
@@ -45,38 +45,38 @@ def test_house_rules_infill_and_floor():
 
 def test_structural_and_rule_off():
     rows = [{"key": "sparse_infill_density", "value": "25%", "set": "25%"}]
-    plan = A.plan_rows(PS, rows, {"rules": A.house_conf({}), "structural": {"is": True, "why": "hook"}})
+    plan = A.plan_rows(PS, rows, {"rules": A.house_conf({}, A.PREFS_LEGACY), "structural": {"is": True, "why": "hook"}})
     assert [r for r in plan if r["key"] == "sparse_infill_density" and r["status"] == "apply"][0]["set"] == "25%"
-    plan = A.plan_rows(PS, rows, {"rules": A.house_conf({"infill": ""})})   # rule off: AI's value stands
+    plan = A.plan_rows(PS, rows, {"rules": A.house_conf({"infill": ""}, A.PREFS_LEGACY)})   # rule off: AI's value stands
     assert [r["set"] for r in plan if r["key"] == "sparse_infill_density"] == ["25%"]
 
 
 def test_flexi_keeps_supports():
     rows = [{"key": "enable_support", "value": "on", "set": "1"}, {"key": "support_type", "value": "tree", "set": "tree(auto)"}]
-    plan = A.plan_rows(PS, rows, {"rules": A.house_conf({}), "flexi": {"flexi": True, "why": "Flexi in title"}})
+    plan = A.plan_rows(PS, rows, {"rules": A.house_conf({}, A.PREFS_LEGACY), "flexi": {"flexi": True, "why": "Flexi in title"}})
     assert all(r["status"] == "blocked" for r in plan if r["key"] in A.SUPPORT_KEYS)
 
 
 def test_painted_supports_stay_on():
     ps = dict(PS, enable_support="1")
-    plan = A.plan_rows(ps, [{"key": "enable_support", "value": "off", "set": "0"}], {"rules": A.house_conf({}), "supportPaint": 120})
+    plan = A.plan_rows(ps, [{"key": "enable_support", "value": "off", "set": "0"}], {"rules": A.house_conf({}, A.PREFS_LEGACY), "supportPaint": 120})
     assert [r["status"] for r in plan if r["key"] == "enable_support"] == ["blocked"]
 
 
 def test_same_value_and_advice_and_mixed_material():
     rows = [{"key": "support_type", "value": "tree", "set": "tree(auto)"}, {"key": "wall_generator", "value": "arachne", "set": "arachne"},
             {"key": "nozzle_temperature", "value": "215", "set": "215"}]
-    plan = {r["key"]: r for r in A.plan_rows(PS, rows, {"rules": A.house_conf({"infill": ""})})}
+    plan = {r["key"]: r for r in A.plan_rows(PS, rows, {"rules": A.house_conf({"infill": ""}, A.PREFS_LEGACY)})}
     assert plan["support_type"]["status"] == "same"
     assert plan["wall_generator"]["status"] == "advice"
     assert plan["nozzle_temperature"]["status"] == "apply" and plan["nozzle_temperature"]["filament"]
     mixed = dict(PS, filament_type=["PLA", "PETG"])
-    plan = {r["key"]: r for r in A.plan_rows(mixed, rows, {"rules": A.house_conf({"infill": ""})})}
+    plan = {r["key"]: r for r in A.plan_rows(mixed, rows, {"rules": A.house_conf({"infill": ""}, A.PREFS_LEGACY)})}
     assert plan["nozzle_temperature"]["status"] == "blocked"
 
 
 def test_prime_tower_house_size():
-    plan = A.plan_rows(PS, [], {"rules": A.house_conf({"infill": "", "primeVolume": "15", "towerBrim": "2"})})
+    plan = A.plan_rows(PS, [], {"rules": A.house_conf({"infill": "", "primeVolume": "15", "towerBrim": "2"}, A.PREFS_LEGACY)})
     keys = {r["key"]: r["set"] for r in plan if r["status"] == "apply"}
     assert keys.get("prime_volume") == "15" and keys.get("prime_tower_brim_width") == "2"
 
@@ -94,7 +94,7 @@ def test_brief_on_real_files():
         p = os.path.join(DATA, f + ".3mf")
         g = A.gather(p, 0, f)
         assert g["facts"]["ok"] and g["thumb"]
-        req = A.build_request(g, A.house_conf({}), A.flexi_for(g, [], f), "claude-sonnet-5-5")
+        req = A.build_request(g, A.house_conf({}, A.PREFS_LEGACY), A.flexi_for(g, [], f), "claude-sonnet-5-5")
         assert req["content"][0]["type"] == "image" and "GEOMETRY" in req["content"][1]["text"]
         assert len(req["content"][1]["text"]) < 12000           # a brief, never the mesh
     g = A.gather(os.path.join(DATA, "scorpion.3mf"), 0, "scorpion")
@@ -131,7 +131,7 @@ def test_apply_with_fake_presets():
 
 def test_house_value_from_ai_is_not_a_blocked_row():
     rows = [{"key": "sparse_infill_density", "value": "12%", "set": "12%"}, {"key": "sparse_infill_pattern", "value": "Gyroid", "set": "gyroid"}]
-    plan = A.plan_rows(PS, rows, {"rules": A.house_conf({})})
+    plan = A.plan_rows(PS, rows, {"rules": A.house_conf({}, A.PREFS_LEGACY)})
     assert not [r for r in plan if r["status"] == "blocked"]
 
 
@@ -140,8 +140,8 @@ def _set(plan, key):
 
 
 def test_brim_outer_only_with_gap():
-    R = A.house_conf({})                                        # plugin default: on, 0.2 mm
-    assert R["brimGap"] == 0.2 and A.house_conf({"brimGap": ""})["brimGap"] is None and A.house_conf({"brimGap": "5"})["brimGap"] == 0.2
+    R = A.house_conf({}, A.PREFS_LEGACY)                                        # the 0.3 preset: on, 0.2 mm
+    assert R["brimGap"] == 0.2 and A.house_conf({"brimGap": ""}, A.PREFS_LEGACY)["brimGap"] is None and A.house_conf({"brimGap": "5"}, A.PREFS_LEGACY)["brimGap"] == 0.2
     ps = dict(PS, brim_type="no_brim")
     rows = [{"key": "brim_type", "value": "Mouse ears", "set": "brim_ears"}, {"key": "brim_width", "value": "6", "set": "6"},
             {"key": "brim_object_gap", "value": "0.1", "set": "0.1"}]
@@ -154,12 +154,12 @@ def test_brim_outer_only_with_gap():
     assert _set(plan, "brim_type") == "no_brim" and _set(plan, "brim_object_gap") is None
     plan = A.plan_rows(dict(PS, brim_type="no_brim"), [], {"rules": R})
     assert not [r for r in plan if "brim" in r["key"]]
-    assert "outer only" in A.model_system(R) and "mm gap" not in A.model_system(A.house_conf({"brimGap": ""}))
+    assert "outer only" in A.model_system(R) and "mm gap" not in A.model_system(A.house_conf({"brimGap": ""}, A.PREFS_LEGACY))
 
 
 def test_prompt_demands_speed_review():
-    sysp = A.model_system(A.house_conf({}))
-    assert "SPEEDS are part of every answer" in sysp and "filament_max_volumetric_speed" in sysp
+    sysp = A.model_system(A.house_conf({}, A.PREFS_LEGACY))
+    assert "SPEEDS:" in sysp and "filament_max_volumetric_speed" in sysp
     assert "top_surface_speed" in A.TUNE and "filament_max_volumetric_speed" in A.PROJECT_KEYS
 
 
@@ -176,7 +176,7 @@ def test_resolve_target_printer():
 
 
 def test_brim_gap_matching_house_rule_is_quiet():
-    plan = A.plan_rows(dict(PS, brim_type="auto_brim"), [{"key": "brim_object_gap", "value": "0.2 mm", "set": "0.2"}], {"rules": A.house_conf({})})
+    plan = A.plan_rows(dict(PS, brim_type="auto_brim"), [{"key": "brim_object_gap", "value": "0.2 mm", "set": "0.2"}], {"rules": A.house_conf({}, A.PREFS_LEGACY)})
     assert not [r for r in plan if r["key"] == "brim_object_gap" and r["status"] == "blocked"]
 
 

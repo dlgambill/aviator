@@ -39,12 +39,13 @@ Instead of saving a key you can set an environment variable before starting Orca
 Press **Flight** with a project open. The panel shows each step as it goes:
 
 1. **Read the plate.** Aviator saves a copy of the open project (unsaved changes included) into its own working folder. Your project file is never touched.
-2. **Measure the model.** Plate size, the tallest part against its base, how much of the surface overhangs, floating undersides, bed contact, painted colors and painted supports.
+2. **Measure the model.** Plate size, the tallest part against its base, steep and mild overhangs, floating undersides, bed contact, flat tops and gentle slopes (where layer lines show), how finely the mesh is detailed, how much of the solid is skin versus infill, the smallest part, painted colors and painted supports.
 3. **Check your library.** If this model is already in your library, its saved answer is reused for free.
 4. **Ask the AI.** A short text summary of the measurements, the plate picture OrcaSlicer rendered, your current settings, and the printer and filaments you have selected go to your provider.
-5. **Check the answer against your rules.** Every suggestion passes the safety rules and your house rules (below) in code before you see it.
+5. **The AI analyzes, then decides.** It first works out what the object is, how it will be used, what matters most for this print and what could make it fail (shown as **Analysis** at the top of the sheet). Then it decides every area for this model from that analysis: layers, walls and skins, infill, supports, adhesion, surface (seam, ironing), speeds and material settings. Your current profile is only the starting point it compares against, not something it tries to keep.
+6. **Check the answer against your rules.** Every suggestion passes the safety rules and your house rules (below) in code before you see it.
 
-You get a settings sheet: each suggested change with its current value, the new value and a short reason, plus warnings and orientation tips. Tick the rows you want and press **Apply**. They become normal unsaved edits to your active process and filament presets, so you can see them in OrcaSlicer, revert them, or save the preset.
+You get a settings sheet: the full plan, each setting with its current value, the new value and a short reason (settings that already match are listed as already set), plus warnings and orientation tips. Tick the rows you want and press **Apply**. They become normal unsaved edits to your active process and filament presets, so you can see them in OrcaSlicer, revert them, or save the preset.
 
 Flight is also a script action, so you can start it from the Plugins dialog or a Speed Dial button.
 
@@ -86,7 +87,7 @@ When a preset leaves a value out, Aviator assumes a conservative one (a 0.4 mm n
 - supports: "Follow the AI" lets the AI turn supports on or off;
 - settings fixed for every file, such as seam position, support type or support top gap.
 
-A new install starts with no house rules. **Fill in** loads a ready-made set (for example **Print farm**, tuned for multi-head printers), and nothing changes until you press **Save**. Settings refuses rules that cannot work together, such as a fixed layer height under the minimum.
+A new install starts with no house rules, and so does a settings file saved by version 0.3: the AI decides every setting from its analysis. House rules are only for settings you always want the same. **Fill in** loads a ready-made set (for example **Print farm**, tuned for multi-head printers), and nothing changes until you press **Save**. Settings refuses rules that cannot work together, such as a fixed layer height under the minimum.
 
 ## Privacy
 
