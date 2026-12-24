@@ -1004,7 +1004,8 @@ TUNE = {
     "top_shell_layers": _num(0, 20, True),
     "bottom_shell_layers": _num(0, 20, True),
     "sparse_infill_density": _pctr(0, 100),
-    "sparse_infill_pattern": _one_of("grid", "gyroid", "cubic", "triangles", "tri-hexagon", "honeycomb", "adaptivecubic", "lightning", "line", "zig-zag", "crosshatch", "supportcubic", "alignedrectilinear", "3dhoneycomb", "hilbertcurve", "archimedeanchords", "octagramspiral", "concentric"),
+    # OrcaSlicer 2.5.4's choices, plus "zig-zag" (rectilinear in older slicers and forks).
+    "sparse_infill_pattern": _one_of("grid", "gyroid", "cubic", "triangles", "tri-hexagon", "honeycomb", "adaptivecubic", "lightning", "line", "rectilinear", "zigzag", "zig-zag", "crosszag", "lockedzag", "quartercubic", "lateral-honeycomb", "lateral-lattice", "tpmsd", "tpmsfk", "crosshatch", "supportcubic", "alignedrectilinear", "3dhoneycomb", "hilbertcurve", "archimedeanchords", "octagramspiral", "concentric"),
     "enable_support": _bool(),
     "support_type": _one_of("normal(auto)", "tree(auto)", "normal(manual)", "tree(manual)"),
     "support_threshold_angle": _num(0, 90, True),
@@ -1017,7 +1018,7 @@ TUNE = {
     "prime_volume": _num(0, 150),
     "wipe_tower_extra_rib_length": _num(0, 50),
     "prime_tower_brim_width": _num(0, 20),
-    "seam_position": _one_of("nearest", "aligned", "back", "random"),
+    "seam_position": _one_of("nearest", "aligned", "aligned_back", "back", "random"),
     "ironing_type": _one_of("no ironing", "top", "topmost", "solid"),
     "only_one_wall_top": _bool(),
     "detect_thin_wall": _bool(),
@@ -1047,7 +1048,9 @@ TUNE = {
     # How finely curves are cut into moves; a smooth, dense model at Orca's 0.012 mm
     # can overload a printer's host computer and stop the print.
     "resolution": _num(0.005, 0.1),
-    "enable_arc_fitting": _bool(),
+    # An enum since OrcaSlicer 2.5 (disabled / enabled / sparse_infill); older slicers and
+    # forks store it as a bool (0 / 1), so the written value follows the project's own form.
+    "enable_arc_fitting": _one_of("disabled", "enabled", "sparse_infill"),
     # Supports that come off clean.
     "support_interface_spacing": _num(0, 5),
     "tree_support_branch_distance_organic": _num(0.5, 10),
@@ -1060,7 +1063,9 @@ ENUM_ALIAS = {
     "support_type": {"tree": "tree(auto)", "tree auto": "tree(auto)", "normal": "normal(auto)", "normal auto": "normal(auto)", "tree manual": "tree(manual)", "normal manual": "normal(manual)"},
     "brim_type": {"auto": "auto_brim", "mouse ears": "brim_ears", "ears": "brim_ears", "brim ears": "brim_ears", "outer brim only": "outer_only", "outer": "outer_only", "outer only": "outer_only", "inner only": "inner_only", "inner brim only": "inner_only", "outer and inner": "outer_and_inner", "no brim": "no_brim", "none": "no_brim", "off": "no_brim"},
     "ironing_type": {"none": "no ironing", "off": "no ironing", "no": "no ironing", "top surfaces": "top", "topmost surface": "topmost", "all solid": "solid"},
-    "sparse_infill_pattern": {"adaptive cubic": "adaptivecubic", "rectilinear": "line", "aligned rectilinear": "alignedrectilinear", "3d honeycomb": "3dhoneycomb", "hilbert curve": "hilbertcurve", "zig zag": "zig-zag", "support cubic": "supportcubic", "tri hexagon": "tri-hexagon"},
+    "sparse_infill_pattern": {"adaptive cubic": "adaptivecubic", "aligned rectilinear": "alignedrectilinear", "3d honeycomb": "3dhoneycomb", "hilbert curve": "hilbertcurve", "support cubic": "supportcubic", "tri hexagon": "tri-hexagon", "quarter cubic": "quartercubic", "cross zag": "crosszag", "locked zag": "lockedzag", "lateral honeycomb": "lateral-honeycomb", "lateral lattice": "lateral-lattice"},
+    "enable_arc_fitting": {"0": "disabled", "1": "enabled", "off": "disabled", "on": "enabled", "false": "disabled", "true": "enabled",
+                           "no": "disabled", "yes": "enabled", "disable": "disabled", "enable": "enabled", "sparse infill only": "sparse_infill", "sparse infill": "sparse_infill"},
 }
 _NUM_RE = re.compile(r"^(-?\d+(?:\.\d+)?)\s*(%|mm/s|mm|°c|°|c|s|sec|seconds|layers?|loops?|walls?)?$", re.I)
 
@@ -1590,6 +1595,37 @@ def _flexi_off_rules(h, res):
     return {"settings": settings, "notes": res["notes"]}
 
 
+# Settings whose stored form differs between slicers: {key: {canonical value: older form}}.
+# OrcaSlicer 2.5 made arc fitting an enum; older slicers and forks keep a bool.
+LEGACY_FORMS = {"enable_arc_fitting": {"disabled": "0", "enabled": "1"}}
+
+
+def current_values(ps, key):
+    """The project's current value(s) for key, each in canonical form (so "250", "250.0" and
+    "250,250" all read as 250, and arc fitting "0" reads as disabled). Per-extruder vectors may be
+    stored as a list or a comma-joined string; empty and "nil" entries (unset slots) are dropped.
+    Returns (canonical list, raw list)."""
+    raw = []
+    for v in as_list((ps or {}).get(key)) if key in (ps or {}) else []:
+        raw.extend(x.strip() for x in (v.split(",") if TUNE.get(key, {}).get("kind") in ("num", "pct") else [v]))
+    raw = [x for x in raw if x and x.lower() != "nil"]
+    canon = []
+    for x in raw:
+        n = normalize(key, x) if key in TUNE else {}
+        canon.append(n.get("value", x))
+    return canon, raw
+
+
+def stored_form(key, value, raw_current):
+    """value (canonical) in the form this project stores key: (value, None) or (None, why)."""
+    legacy = LEGACY_FORMS.get(key)
+    if legacy and raw_current and all(x in legacy.values() for x in raw_current):
+        if value not in legacy:
+            return None, f"this slicer stores {key} as on/off only"
+        return legacy[value], None
+    return value, None
+
+
 def plan_rows(ps, ai_rows, h):
     """Everything the panel shows: each row is 'apply' (tickable), 'same', 'blocked' or 'advice'.
     h["machine"] is machine_context() (built from ps when absent); every value is capped to it."""
@@ -1620,8 +1656,8 @@ def plan_rows(ps, ai_rows, h):
             rows.append({**base, "status": "blocked", "reason": n["error"]})
             continue
         all_slots = bool(row.get("allSlots")) and TUNE[key]["filament"]
-        cur = as_list((ps or {}).get(key)) if key in (ps or {}) else []
-        cur_now = cur[0] if cur else None
+        cur, cur_raw = current_values(ps, key)
+        cur_now = cur_raw[0] if cur_raw else None
         if cur and all(c == n["value"] for c in cur) and not (all_slots and len(cur) < n_fil):
             rows.append({**base, "status": "same", "set": n["value"], "reason": f"already {n['value']}"})
             continue
@@ -1645,7 +1681,14 @@ def plan_rows(ps, ai_rows, h):
             if cur and all(c == n["value"] for c in cur) and not (all_slots and len(cur) < n_fil):
                 rows.append({**base, "status": "same", "set": n["value"], "reason": f"already {n['value']}"})
                 continue
-        rows.append({**base, "status": "apply", "set": n["value"], "current": cur_now, "filament": TUNE[key]["filament"], **({"allSlots": True} if all_slots else {})})
+        # RULE: written in the form this project's slicer stores (e.g. arc fitting 0/1 on older slicers).
+        out_val, form_block = stored_form(key, n["value"], cur_raw)
+        if form_block:
+            rows.append({**base, "status": "blocked", "reason": form_block})
+            continue
+        if cur_raw:
+            base["from"] = cur_now   # what Orca has now, in its own form, over the AI's reading of it
+        rows.append({**base, "status": "apply", "set": out_val, "current": cur_now, "filament": TUNE[key]["filament"], **({"allSlots": True} if all_slots else {})})
     for nt in hr["notes"]:
         rows.append({"key": nt["key"], "label": nt["key"], "value": nt["value"], "why": "", "status": "blocked", "reason": nt["reason"]})
     return rows
