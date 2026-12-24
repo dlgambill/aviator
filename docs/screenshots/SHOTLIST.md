@@ -14,7 +14,7 @@ at least 1600 px wide for the hero.
 | Slot | File | What to show |
 | --- | --- | --- |
 | 01 | `01-hero.png` | OrcaSlicer with a model on the plate and Aviator docked on the right, showing a finished settings sheet (Analysis visible). The picture for the top of the README. |
-| 02 | `02-install-local-plugin.png` | Plugins dialog with the arrow menu next to Browse plugins open and **Install local plugin** visible. |
+| 02 | `02-install-local-plugin.png` | Plugins dialog with the arrow menu next to Install plugin open and **Install local plugin** visible. |
 | 03 | `03-permissions.png` | OrcaSlicer's permission prompt for Aviator (network host and library folder). Only if it can be shown without changing anyone's saved grants; otherwise skip. |
 | 04 | `04-settings-key.png` | Aviator Settings: provider chosen, key field masked, the success message after **Test key**, model menu. |
 | 05 | `05-flight-progress.png` | Flight running, steps list part way through. |
@@ -24,3 +24,5 @@ at least 1600 px wide for the hero.
 | 09 | `09-already-optimized.png` | Reopened model that is already in the library: the notice with **Reuse its settings** and **Open saved copy**. |
 | 10 | `10-library.png` | The **Library** list expanded at the bottom of the panel. |
 | 11 | `11-companion.png` | The companion window with a settings sheet for a project. |
+
+**Status 2026-12-24:** 02 and 04-10 are in (OrcaSlicer 2.5.4, built-in 3DBenchy, Aviator 0.8.0). Still open: 01 hero (the 3D view captures grey while the PC is locked), 03 permission prompt (needs a fresh install or reset grants), 11 companion (needs the slicers closed). Their README slots are hidden comments until then.
