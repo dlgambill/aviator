@@ -42,7 +42,7 @@ That's it. Out of the box there are no house rules, so the AI decides every sett
 ## Requirements
 
 - **OrcaSlicer 2.5.4 or newer** on Windows, macOS or Linux. Aviator uses OrcaSlicer's Python plugin system, which first shipped in 2.5; 2.5.4 is the version it is tested on.
-- **An API key** for Claude (Anthropic), Gemini (Google) or OpenAI. A flight costs roughly one to six cents depending on the model you pick (see [Cost](#cost)).
+- **An API key** for Claude (Anthropic), Gemini (Google) or OpenAI. Each flight is a paid call billed by your provider; the one measured so far cost about $0.06 with Claude Opus 5.6 (see [Cost](#cost)).
 - Using **Snapmaker Orca, Bambu Studio, Flash Studio (Orca-Flashforge) or OrcaSlicer before 2.5?** The plugin cannot load there. Use the [companion](#aviator-for-other-slicers-the-companion) instead.
 
 ## Install
@@ -80,7 +80,7 @@ A key is a password for your account: anyone with it can spend your credit. Don'
 ### Claude (Anthropic)
 
 1. Sign in or create an account at the [Claude Console](https://platform.claude.com/).
-2. Add prepaid credit on the [Billing page](https://platform.claude.com/spending/billing). Five dollars lasts a long time at a few cents per flight.
+2. Add prepaid credit on the [Billing page](https://platform.claude.com/spending/billing). The minimum purchase is $5.
 3. Open [API keys](https://platform.claude.com/keys/api-keys) and click **Create key**. If the dialog offers other ways to connect first, choose **Somewhere else**. Give it a name such as "Aviator".
 4. Copy the key (it starts with `sk-ant-`). The Console shows it **only once**; if you lose it, make a new one.
 
@@ -97,7 +97,7 @@ New accounts start on Google's **free tier**, with daily limits per model. Free-
 ### OpenAI
 
 1. Sign in or create an account at the [OpenAI Platform](https://platform.openai.com/).
-2. Add credit on the [Billing page](https://platform.openai.com/settings/organization/billing/overview).
+2. Add credit on the [Billing page](https://platform.openai.com/settings/organization/billing/overview). Aviator needs API credit; a ChatGPT subscription does not cover it.
 3. Open [API keys](https://platform.openai.com/api-keys) and create a new secret key named "Aviator".
 4. Copy the key (it starts with `sk-`). It is shown only once.
 
@@ -250,14 +250,45 @@ When a preset leaves a value out, Aviator assumes a conservative one (a 0.4 mm n
 
 ## Cost
 
-You pay your provider directly, per flight. What a flight costs depends mostly on the model:
+**Aviator is free. The AI is not.** Each flight is a paid call to the provider you chose, billed to your own account by that provider. Aviator never sees your bill and takes no cut.
 
-- **Claude Sonnet 5.5 (default)** and **GPT-6.2 Sol**: about one to two cents.
-- **Claude Opus 5.6**: about six cents (measured on real flights during testing).
-- **Claude Haiku 5.5** and **GPT-6 Luna**: a fraction of a cent.
-- **Gemini**: free within Google's free-tier limits; Aviator shows no estimate for Gemini, because Google does not list prices for these models in a form Aviator can use.
+**What we have measured:** about **$0.06 per flight** with Claude Opus 5.6, on two real multi-part models during testing (an earlier 0.6 build). That is the only figure measured so far. Your cost will differ with the model you pick, the file (more parts and detail mean a longer brief), and the version (0.7 and later ask the AI for a fuller plan, which can mean a longer answer).
 
-The panel shows an estimate for Claude and OpenAI models. Flying the same plate again with the same settings is answered from a local cache for free, and a model already in your library reuses its saved answer for free. **Fly again with a fresh answer** always asks the AI again.
+**Prices per million tokens**, from each provider's own pricing page on 2026-12-24 (input / output, US dollars). Check the provider's page before you rely on them; providers change prices.
+
+| Model in Aviator | Input | Output | Compared with the measured Opus flight |
+| --- | --- | --- | --- |
+| Claude Opus 5.6 (most thorough) | $4 | $20 | measured, about $0.06 |
+| Claude Sonnet 5.5 (default) / Sonnet 5.6 | $2 | $10 | half the token price, so expect about half (not measured) |
+| Claude Haiku 5.5 (cheapest) | $0.10 | $0.50 | one fortieth of the token price (not measured) |
+| GPT-6.3 Astra (most thorough) | $8 | $40 | not measured |
+| GPT-6.2 Sol (default) | $2 | $10 | not measured |
+| GPT-6.1 Terra | $1 | $5 | not measured |
+| GPT-6 Luna (cheapest) | $0.10 | $0.50 | not measured |
+| Gemini 3.8 Flash (default) | $0.75, $1.50 from 2027-01-01 | $3.75, $7.50 from 2027-01-01 | not measured |
+| Gemini 3.5 Flash-Lite (cheapest) | $0.30 | $2.50 | not measured |
+| Gemini 4 Argon (most thorough) | not listed | not listed | not measured |
+
+Sources: [Claude pricing](https://platform.claude.com/docs/en/about-claude/pricing), [OpenAI pricing](https://developers.openai.com/api/docs/pricing), [Gemini pricing](https://aistudio.google.com/docs/pricing). Different providers count tokens differently, so the same per-token price does not mean the same cost per flight. Gemini counts the model's "thinking" as output. On Google's free tier, Gemini 3.8 Flash and 3.5 Flash-Lite cost nothing within the daily limits (and free-tier prompts may be used by Google, see [Gemini](#gemini-google)).
+
+**What costs a call and what doesn't:**
+
+| Action | AI call? |
+| --- | --- |
+| **Flight** on a new model | Yes, one call |
+| **Fly again with a fresh answer** | Yes, one more call every time |
+| **Test key** | Yes, a one-word request (a tiny fraction of a cent) |
+| **Flight** again on the same plate with the same settings | No, answered from the local cache |
+| A model already in your library: **Reuse its settings** or **Open saved copy** | No |
+| Opening Aviator, Settings, **Apply**, the library list | No |
+
+**Estimates in the panel.** After a flight the panel shows an estimated cost for Claude and OpenAI models, worked out from the token counts the provider reports and Aviator's built-in price table. It shows none for Gemini or for a model name you typed yourself, rather than guess. Your provider's usage page is the real bill.
+
+**Set a spending limit** so a mistake can never cost more than you chose:
+
+- **Claude:** usage is paid from prepaid credit you buy on the [Billing page](https://platform.claude.com/spending/billing) (minimum $5), so with credit only, you can't spend more than you bought.
+- **OpenAI:** set a monthly limit for the account on the [Limits page](https://platform.openai.com/settings/organization/limits), or a hard limit on just the Aviator key by editing it on the [API keys page](https://platform.openai.com/api-keys).
+- **Gemini:** set a **Monthly spend cap** on the project's Spend page in [AI Studio](https://aistudio.google.com/). Google notes the cap can be overshot slightly because its billing runs about ten minutes behind.
 
 ## Privacy
 

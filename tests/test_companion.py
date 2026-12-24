@@ -204,10 +204,10 @@ def test_detect_on_mac_and_linux(monkeypatch):
 
 
 def _detect_on_mac_and_linux():
-    found = slicers.detect(env={}, platform="darwin", exists=lambda p: p in ("/Applications/BambuStudio.app", "/Users/d/Applications/OrcaSlicer.app"),
-                           home="/Users/d")
+    found = slicers.detect(env={}, platform="darwin", exists=lambda p: p in ("/Applications/BambuStudio.app", "/Users/maker/Applications/OrcaSlicer.app"),
+                           home="/Users/maker")
     assert found == [{"flavor": "bambu", "label": "Bambu Studio", "path": "/Applications/BambuStudio.app"},
-                     {"flavor": "orca", "label": "OrcaSlicer", "path": "/Users/d/Applications/OrcaSlicer.app"}]
+                     {"flavor": "orca", "label": "OrcaSlicer", "path": "/Users/maker/Applications/OrcaSlicer.app"}]
     globs = []
     found = slicers.detect(env={}, platform="linux", exists=lambda p: p == "/home/d/.local/share/flatpak/app/io.github.softfever.OrcaSlicer",
                            which=lambda n: "/usr/bin/snapmaker-orca" if n == "snapmaker-orca" else None,
@@ -339,11 +339,11 @@ def test_errors_are_readable(env, tmp_path):
 
 # ---- settings file ------------------------------------------------------------------------------
 def test_config_paths_per_os():
-    assert config.config_dir({"APPDATA": "C:\\Users\\D\\AppData\\Roaming"}, "win32", "C:\\Users\\D") == "C:\\Users\\D\\AppData\\Roaming\\Aviator"
-    assert config.config_dir({}, "win32", "C:\\Users\\D") == "C:\\Users\\D\\AppData\\Roaming\\Aviator"
-    assert config.config_path({}, "win32", "C:\\Users\\D") == "C:\\Users\\D\\AppData\\Roaming\\Aviator\\companion.json"
+    assert config.config_dir({"APPDATA": "C:\\Users\\Maker\\AppData\\Roaming"}, "win32", "C:\\Users\\Maker") == "C:\\Users\\Maker\\AppData\\Roaming\\Aviator"
+    assert config.config_dir({}, "win32", "C:\\Users\\Maker") == "C:\\Users\\Maker\\AppData\\Roaming\\Aviator"
+    assert config.config_path({}, "win32", "C:\\Users\\Maker") == "C:\\Users\\Maker\\AppData\\Roaming\\Aviator\\companion.json"
     assert config.config_path({}, "linux", "/home/d") == "/home/d/.config/aviator/companion.json"
-    assert config.config_dir({}, "darwin", "/Users/d") == "/Users/d/Library/Application Support/Aviator"
+    assert config.config_dir({}, "darwin", "/Users/maker") == "/Users/maker/Library/Application Support/Aviator"
     assert config.config_dir({}, "linux", "/home/d") == "/home/d/.config/aviator"
     assert config.config_path({"AVIATOR_COMPANION_CONFIG": "/x.json"}) == "/x.json"
 
@@ -632,7 +632,7 @@ def test_preset_problems_reach_the_user_readably(env, slicer, tmp_path):
 
 # ---- 0.6.2: Windows exit codes, same program, open slicers, isolation ---------------------------
 @pytest.mark.parametrize("code,want", [
-    (0xFFFFFFE8, False),   # -24: file version not supported (seen on Danny's computer)
+    (0xFFFFFFE8, False),   # -24: file version not supported (seen in testing)
     (0xFFFFFFEF, False),   # -17: process not compatible
     (-24, False), (-17, False), (1, False),
     (0xC0000005, True),    # access violation (Snapmaker Orca 2.4.2's import crash)
