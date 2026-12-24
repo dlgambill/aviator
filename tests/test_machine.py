@@ -167,7 +167,7 @@ def test_request_and_cache_key_follow_the_machine():
     keys = set()
     for ps in MACHINES.values():
         req = A.build_request(dict(g, ps=ps, machine=A.machine_context(ps)), A.house_conf({}, OFF), {"flexi": False}, "m")
-        assert "MACHINE LIMITS" in req["text"] and "whatever printer" in req["system"]
+        assert "MACHINE LIMITS" in req["text"] and "The printer can be anything" in req["system"]
         keys.add(req["key"])
     assert len(keys) == 3
 

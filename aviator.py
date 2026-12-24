@@ -6,7 +6,7 @@
 # name = "Aviator"
 # description = "Press Flight to measure the plate, ask Claude, Gemini or OpenAI which settings it needs, apply the ones you tick, and keep an optimized copy in your library."
 # author = "Conduit Lab"
-# version = "0.6.3"
+# version = "0.7.0"
 # ///
 """Aviator - an OrcaSlicer 2.5 plugin.
 
@@ -25,9 +25,11 @@ One file, Python standard library only, nothing else to install or run:
      The printer and filament context (bed, nozzle, tool heads, speed and layer
      limits, each filament's temperature range and flow) is read from the active
      Orca presets, so it works on any printer.
-  4. The answer comes back as a settings sheet. House rules (infill, minimum
-     layer height, flexi supports, painted supports, prime tower) are enforced
-     here in code, and every value is checked against a whitelist of keys and
+  4. The AI first analyzes the model (what it is, its use, what matters, what
+     could fail), then decides every area from that analysis: layers, walls,
+     infill, supports, adhesion, surface, speeds, material. The answer comes
+     back as a settings sheet. Safety rules (flexi and painted supports) and
+     any house rules the person set are enforced here in code, and every value is checked against a whitelist of keys and
      ranges, then capped to the printer's and the filament's limits, before it
      can be applied.
   5. "Apply" writes the ticked rows into the active process / filament presets
@@ -71,13 +73,14 @@ try:
 except ImportError:  # imported by the offline tests
     orca = None
 
-PLUGIN_VERSION = "0.6.3"
-PROMPT_VERSION = "aviator 0.3"  # 0.3: printer and filament context from the active presets
+PLUGIN_VERSION = "0.7.0"
+PROMPT_VERSION = "aviator 0.4"  # 0.4: analysis first, a full plan across every area, preferences only when set
 
 API_DEFAULT = "https://api.anthropic.com"
 API_VERSION = "2023-06-01"
 TIMEOUT_S = 150
 CACHE_MAX = 60
+MAX_SETTINGS = 36  # rows one answer may hold: a full plan across every decision area
 MAX_OUTPUT_TOKENS = 16000  # room for the model's own reasoning; only what is used is billed
 
 # Provider menus. Prices are USD per million tokens (input, output); only used for
@@ -134,6 +137,7 @@ MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,99}$")
 MAX_BYTES = 160 * 1024 * 1024  # uncompressed XML across all mesh files
 STEEP_DEG = 60   # normal angle from straight down; < 60 = leans more than 30 deg past vertical (Orca's default support threshold)
 FLAT_DEG = 10    # faces this close to horizontal, pointing down, are undersides
+SHALLOW_DEG = 45 # upward faces flatter than this (but not flat) show layer steps most
 BED_EPS = 0.3    # mm above the lowest point still counts as touching the bed
 IDENTITY = [1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0, 0, 0, 0]
 
@@ -236,6 +240,7 @@ def parse_model(data: bytes) -> dict:
 
 _COS_STEEP = math.cos(math.radians(STEEP_DEG))
 _COS_FLAT = math.cos(math.radians(FLAT_DEG))
+_COS_SHALLOW = math.cos(math.radians(SHALLOW_DEG))
 
 
 def measure(mesh: dict, M) -> dict:
@@ -255,7 +260,8 @@ def measure(mesh: dict, M) -> dict:
     cos_steep, cos_flat = _COS_STEEP, _COS_FLAT
     bed_z = mnz + BED_EPS
     sqrt = math.sqrt
-    area = vol6 = steep = flat = flat_bed = mild = up_flat = 0.0
+    area = vol6 = steep = flat = flat_bed = mild = up_flat = shallow = 0.0
+    cos_shallow = _COS_SHALLOW
     ntri = 0
     for a, b, c in T:
         if a >= nv or b >= nv or c >= nv or a < 0 or b < 0 or c < 0:
@@ -286,12 +292,14 @@ def measure(mesh: dict, M) -> dict:
                 mild += ar
         elif dz >= cos_flat:
             up_flat += ar
+        elif dz >= cos_shallow:
+            shallow += ar
     return {
         "minx": mnx, "miny": mny, "minz": mnz,
         "maxx": mxx, "maxy": mxy, "maxz": mxz,
         "area": area, "volume": abs(vol6 / 6),
         "steep": steep, "flat": flat, "flatBed": flat_bed, "mild": mild,
-        "upFlat": up_flat, "tris": ntri,
+        "upFlat": up_flat, "shallow": shallow, "tris": ntri,
     }
 
 
@@ -383,13 +391,13 @@ def facts_3mf(zf: zipfile.ZipFile, only=None, names=None, max_bytes=MAX_BYTES) -
     if not inst:
         return {"ok": False, "reason": "mesh data past the size budget" if state["truncated"] else "no printable mesh found", "truncated": state["truncated"]}
 
-    g = {k: 0.0 for k in ("area", "volume", "steep", "flat", "bed", "mild", "upFlat")}
+    g = {k: 0.0 for k in ("area", "volume", "steep", "flat", "bed", "mild", "upFlat", "shallow")}
     g.update(minx=min(s["minx"] for s in inst), miny=min(s["miny"] for s in inst), minz=min(s["minz"] for s in inst),
              maxx=max(s["maxx"] for s in inst), maxy=max(s["maxy"] for s in inst), maxz=max(s["maxz"] for s in inst))
     tris = 0
     for s in inst:
-        for k in ("area", "volume", "steep", "mild", "upFlat"):
-            g[k] += s[k]
+        for k in ("area", "volume", "steep", "mild", "upFlat", "shallow"):
+            g[k] += s.get(k, 0.0)
         tris += s["tris"]
     floating = 0
     for s in inst:
@@ -438,6 +446,21 @@ def facts_3mf(zf: zipfile.ZipFile, only=None, names=None, max_bytes=MAX_BYTES) -
             "bed_contact_cm2": _r1(g["bed"] / 100),
             "bed_contact_pct_of_footprint": _pct(g["bed"], footprint),
             "floating_instances": floating,
+        },
+        "surface": {
+            # Flat tops (ironing, top layers) and gentle up-facing slopes (where layer steps show,
+            # so layer height matters most), as shares of the whole surface.
+            "top_flat_pct": _pct(g["upFlat"], g["area"]),
+            "shallow_slope_pct": _pct(g["shallow"], g["area"]),
+        },
+        "detail": {
+            "tris_per_cm2": _r1(tris / max(g["area"] / 100, 1e-9)),
+            # mm2 of surface per mm3 of volume: high = thin, detailed or hollow-looking; low = chunky.
+            "surface_to_volume": _r2(g["area"] / max(g["volume"], 1e-9)),
+            # What share of the solid a 1.2 mm skin (3 walls of a 0.4 nozzle) would fill: near 100 =
+            # infill barely matters, low = infill decides strength, weight and time.
+            "skin_share_pct": min(100.0, _pct(g["area"] * 1.2, g["volume"])),
+            "smallest_part_mm": _r1(min((min(s["maxx"] - s["minx"], s["maxy"] - s["miny"], s["maxz"] - s["minz"]) for s in inst), default=0)),
         },
         "tallest": tallest,
         "paint": {"colors": len(paint), "painted_tris": painted_tris, "painted_pct": _pct(painted_tris, tris)},
@@ -906,6 +929,16 @@ def model_brief_lines(name, facts, objects, ps, plate, flexi=None, ctx=None) -> 
                  f"{o['flat_unsupported_pct']}% is flat underside not on the bed (bridges or floating)"
                  + (f"; {o['floating_instances']} part{' sits' if o['floating_instances'] == 1 else 's sit'} above the plate with nothing under it" if o["floating_instances"] else "")
                  + f"; bed contact {o['bed_contact_cm2']} cm2 = {o['bed_contact_pct_of_footprint']}% of the footprint")
+        if f.get("surface"):
+            sf = f["surface"]
+            L.append(f"SURFACES: {sf['top_flat_pct']}% of the surface is flat and faces up (top skins, ironing candidates); "
+                     f"{sf['shallow_slope_pct']}% is gently sloped upward (10-45 degrees from flat, where layer steps show most); "
+                     f"{o.get('mild_pct', 0)}% faces down at a mild angle (prints without support but shows the overhang)")
+        if f.get("detail"):
+            dt = f["detail"]
+            L.append(f"DETAIL: {dt['tris_per_cm2']} triangles per cm2 of surface (higher = finer modeled detail or curves); "
+                     f"surface-to-volume {dt['surface_to_volume']} per mm; a 1.2 mm skin would be about {dt['skin_share_pct']}% of the solid volume "
+                     f"(near 100 = walls are the part, low = infill drives strength, weight and time); smallest part dimension {dt['smallest_part_mm']} mm")
         if f.get("tallest"):
             t = f["tallest"]
             L.append(f"STABILITY: tallest part is {t['height_mm']} mm on a {t['base_mm'][0]} x {t['base_mm'][1]} mm base (height {t['aspect']}x its narrowest base dimension)")
@@ -1165,22 +1198,18 @@ PRESETS = {
 
 
 def prefs_base(c: dict | None) -> dict:
-    """Which preference set fills in what a saved config leaves out. A config saved with
-    house rules is complete (a preference added since then is off); one saved by 0.3
-    before it had house rules gets 0.3's defaults; a new install starts with none."""
-    c = c if isinstance(c, dict) else {}
-    if isinstance(c.get("house"), dict):
-        return PREFS_OFF
-    if any(k in c for k in ("api_key", "model", "targetPrinter", "flexiDesigners")):
-        return PREFS_LEGACY
+    """Which preference set fills in what a saved config leaves out: none, always. Since 0.7
+    the AI decides every setting from its analysis of the file; preferences apply only when
+    the person sets them (a config saved by 0.3 no longer brings 0.3's fixed infill and
+    layer floor back on its own - "Version 0.3 defaults" is still a preset in Settings)."""
     return PREFS_OFF
 
 
 def house_conf(h: dict | None = None, base: dict | None = None) -> dict:
     """Saved preferences -> the rules the code enforces. A key absent from h comes from
-    base (default: 0.3's defaults); blank turns that preference off; a value that fails
+    base (default: none); blank turns that preference off; a value that fails
     its check falls back to base."""
-    base = PREFS_LEGACY if base is None else base
+    base = PREFS_OFF if base is None else base
     h = h if isinstance(h, dict) else {}
 
     def pick(key):
@@ -1626,59 +1655,93 @@ def plan_rows(ps, ai_rows, h):
 # Prompt and answer
 # =============================================================================
 def house_line(R, ctx=None) -> str:
-    """The HOUSE RULES line of the prompt, built from the user's own preferences, so a preference
-    that is off is not stated either. The same rules are enforced in code after the answer."""
+    """The SAFETY and USER PREFERENCES lines of the prompt. Safety rules always apply; a preference
+    is stated only when the person set it in Settings, so with none set every choice is the AI's.
+    The same rules are enforced in code after the answer."""
+    structural = (" When the part is structural (it carries a load, takes a screw, clips or hangs something), set \"structural\" to {\"is\":true,\"why\":\"...\"}.")
+    if R.get("supports") == "ai":
+        sup = (" On flexi or articulated models supports are always off (they grow into the joint gaps and fuse them) - do not suggest supports for those."
+               " On every other model always give enable_support (1 or 0); when the project already has supports and they are needed, its own support settings are kept.")
+    else:
+        sup = (" On flexi or articulated models, support settings stay exactly as the designer set them (supports grow into the joint gaps and fuse them) - do not suggest support changes for those.")
+    safety = ("SAFETY (always enforced after you answer): stay inside LIMITS." + sup +
+              " Supports the designer painted stay on. When an area of a non-flexi model needs support the designer did not give it, say where in \"watch\" (e.g. \"wing tips overhang - paint supports there\").")
+    prefs = []
     if R.get("infillPct") is not None:
         pat = f" {R['pattern']}" if R.get("pattern") else ""
-        infill = (f"infill is {R['infill']}{pat} unless the part is structural (it carries a load, takes a screw, clips or hangs something); "
-                  f"if it is, set \"structural\" to {{\"is\":true,\"why\":\"...\"}} and give the infill density you want ({R['infill']} or more).")
-    else:
-        infill = ("infill is yours to choose; when the part is structural (it carries a load, takes a screw, clips or hangs something), also set \"structural\" to {\"is\":true,\"why\":\"...\"}."
-                  + (f" The infill pattern is always {R['pattern']}." if R.get("pattern") else ""))
-    floor = f" Layer height is never below {_fmt_num(R['minLayer'])} mm." if R.get("minLayer") is not None else ""
+        prefs.append(f"infill is {R['infill']}{pat} unless the part is structural; if it is, give the infill density you want ({R['infill']} or more).")
+    elif R.get("pattern"):
+        prefs.append(f"The infill pattern is always {R['pattern']}.")
+    if R.get("minLayer") is not None:
+        prefs.append(f"Layer height is never below {_fmt_num(R['minLayer'])} mm.")
     pt = [x for x in (f"prime volume {_fmt_num(R['primeVolume'])} mm3" if R.get("primeVolume") is not None else None,
                       f"rib length {_fmt_num(R['ribLength'])} mm" if R.get("ribLength") is not None else None,
                       f"tower brim {_fmt_num(R['towerBrim'])} mm" if R.get("towerBrim") is not None else None) if x]
-    tower = ""
     if R.get("primeTower") == "0":
-        tower = " The prime tower is always off (enable_prime_tower 0) - do not suggest turning it on or changing its size."
+        prefs.append("The prime tower is always off (enable_prime_tower 0) - do not suggest turning it on or changing its size.")
     elif R.get("primeTower") == "1":
-        tower = " The prime tower is always on (enable_prime_tower 1) - do not suggest turning it off."
+        prefs.append("The prime tower is always on (enable_prime_tower 1) - do not suggest turning it off.")
     if R.get("primeTower") != "0" and pt:
-        tower += f" The prime tower's size is fixed ({', '.join(pt)}) - do not suggest prime tower size changes."
-    idle = (f" Parked heads hold {R['idleTemp']} C while another head prints (idle_temperature {R['idleTemp']}) - do not suggest idle or standby temperatures."
-            if R.get("idleTemp") is not None and not (ctx and ctx.get("heads") == 1) else "")
-    brim = (f" A brim, when a part needs one, is always outer only (brim_type outer_only) with a {_fmt_num(R['brimGap'])} mm gap "
-            "(brim_object_gap) - decide only whether a brim is needed and its width." if R.get("brimGap") is not None else "")
+        prefs.append(f"The prime tower's size is fixed ({', '.join(pt)}) - do not suggest prime tower size changes.")
+    if R.get("idleTemp") is not None and not (ctx and ctx.get("heads") == 1):
+        prefs.append(f"Parked heads hold {R['idleTemp']} C while another head prints (idle_temperature {R['idleTemp']}) - do not suggest idle or standby temperatures.")
+    if R.get("brimGap") is not None:
+        prefs.append(f"A brim, when a part needs one, is always outer only (brim_type outer_only) with a {_fmt_num(R['brimGap'])} mm gap "
+                     "(brim_object_gap) - decide only whether a brim is needed and its width.")
     F = R.get("force") or {}
-    forced = (" These are fixed for every file, so do not suggest them: " + ", ".join(f"{k} {v}" for k, v in F.items()) + ".") if F else ""
+    if F:
+        prefs.append("These are fixed for every file, so do not suggest them: " + ", ".join(f"{k} {v}" for k, v in F.items()) + ".")
     if R.get("supports") == "ai":
-        sup = (" On flexi or articulated models supports are always off - do not suggest supports for those (supports grow into the joint gaps and fuse them)."
-               " On every other model YOU decide whether supports are needed: always give enable_support (1 or 0); when the project already has supports and"
-               " they are needed, its own support settings are kept. Supports the designer painted stay on.")
+        prefs.append("YOU decide whether supports are needed on every non-flexi model.")
+    if prefs:
+        pl = ("USER PREFERENCES (the person chose these in Settings; they are enforced after you answer, so work inside them and decide everything else yourself): "
+              + " ".join(prefs))
     else:
-        sup = (" On flexi or articulated models, support settings stay exactly as the designer set them - do not suggest support changes for those"
-               " (supports grow into the joint gaps and fuse them). Supports the designer painted stay on.")
-    return ("HOUSE RULES (the user's own, enforced after you answer - work inside them): " + infill + floor + tower + idle + brim + forced + sup +
-            " When an area of a non-flexi model needs support the designer did not give it, say where in \"watch\" (e.g. \"wing tips overhang - paint supports there\").")
+        pl = "USER PREFERENCES: none. Every setting is yours to decide from your analysis of this model."
+    return safety + structural + "\n" + pl
+
+
+# The areas every answer decides, in the order a person reads them. Each is decided for THIS
+# model, so the sheet shows a full plan, not only the settings that happened to differ.
+DECISION_AREAS = [
+    ("Layers", "layer_height and initial_layer_print_height: from the visible detail, the gentle slopes where steps show, the part's size and the nozzle"),
+    ("Walls and skins", "wall_loops, top_shell_layers, bottom_shell_layers, only_one_wall_top, detect_thin_wall: from strength needs, thin features and the flat tops"),
+    ("Infill", "sparse_infill_density and sparse_infill_pattern: from how the part is used and how much of it is skin versus interior"),
+    ("Supports", "enable_support and, when on, support_type, support_threshold_angle, support_on_build_plate_only, support_top_z_distance: from the overhang and floating numbers"),
+    ("Adhesion", "brim_type, brim_width, skirt_loops, elefant_foot_compensation: from bed contact, height against base, and the material's warping"),
+    ("Surface", "seam_position, ironing_type, resolution, enable_arc_fitting: from where the visible faces are, the flat tops and the mesh density"),
+    ("Speeds", "outer_wall_speed, inner_wall_speed, sparse_infill_speed, internal_solid_infill_speed, top_surface_speed, initial_layer_speed, plus bridge_speed and overhang speeds when the numbers call for it"),
+    ("Material", "nozzle and bed temperatures, fan_min_speed, fan_max_speed, slow_down_layer_time: from the filament in the slots and how small the layers are"),
+]
 
 
 def model_system(R, ctx=None) -> str:
     return "\n".join([
-        "You choose slicer settings for a 3MF project that is about to be sliced in OrcaSlicer, on whatever printer the person has: a bed slinger, a CoreXY, a printer with a filament changer or one with several tool heads. The target printer is described under PRINTER, MACHINE LIMITS and MATERIAL HANDLING (from the active printer preset); go by those, never by what a typical printer can do.",
-        "You are given: the plate render saved in the project (an image, when there is one); geometry MEASURED from the meshes (sizes in mm, the tallest part against its narrowest base, what share of the surface faces down steeply enough to need support at Orca's 30 degree default, undersides that float, bed contact, painted faces, solid volume); the settings Orca would slice with right now (often the designer's profile, sometimes for a different printer); and the filament set in each slot.",
-        "Recommend the settings a careful operator would set before slicing this specific model for this specific machine and material. Anchor on the current settings: keep what is right, change only what the geometry, the material, or the printer calls for, and say why in a few words. Use Orca's setting keys so a person can find them. Temperatures follow the filament in the slots, not the designer's file.",
-        "Do not guess at geometry you were not given; the numbers are the truth, the image is for context (shape, detail, how parts sit). If the project already carries a support or brim choice that the numbers agree with, keep it and say so.",
-        "GOAL: the best-looking print at the fastest speed that still looks that good: spend time only where someone will see it, and never slow a whole print down for detail it does not have. Change something only when the model gives you a reason; do not list a setting whose value the project already has.",
-        "SPEEDS are part of every answer, never skipped: check outer_wall_speed, inner_wall_speed, sparse_infill_speed, internal_solid_infill_speed, top_surface_speed and initial_layer_speed (and bridge_speed / overhang speeds when the overhang numbers call for it) against THIS model. Visible detail, small parts and short layers want slower outer walls and top surfaces; large, simple or hidden areas want inner walls, infill and solid infill as fast as the filament allows. The flow limit is speed (mm/s) x line width (mm) x layer height (mm) <= filament_max_volumetric_speed (mm3/s): work it out from the numbers given, stay just under it for hidden features, and say the mm3/s in \"why\" when a speed is set by that limit. Never exceed the printer's max speeds under MACHINE LIMITS, and scale speeds, layer heights and line widths to the nozzle diameter given. The current speeds were usually set for another printer or model, so expect to change some; if every speed really is right, say so in the summary.",
+        "You are an expert 3D printing engineer. Your job is to work out the BEST POSSIBLE OrcaSlicer settings for this specific model, on this specific printer, with this specific filament. You decide them from your own analysis, the way an expert would before slicing a print that matters - not by keeping a profile and not by applying a generic recipe.",
+        "The printer can be anything: a bed slinger, a CoreXY, one with a filament changer or several tool heads. It is described under PRINTER, MACHINE LIMITS and MATERIAL HANDLING (from the active printer preset); go by those, never by what a typical printer can do.",
+        "You are given: the plate render saved in the project (an image, when there is one); geometry MEASURED from the meshes (sizes, the tallest part against its base, steep and mild overhangs, floating undersides, bed contact, flat tops, gentle slopes, mesh detail, how much of the solid is skin, paint); the settings Orca would slice with right now; and the filament in each slot. The numbers are the truth; the image and names tell you what the object is and which faces people will see. Do not invent geometry you were not given.",
+        "STEP 1 - ANALYZE. Before choosing anything, work out: what the object is; how it will be used (display piece, toy, functional or mechanical part, enclosure, wearable, print-in-place, and so on); what matters most for THIS print (surface finish on which faces, strength in which direction, dimensional accuracy, flexibility, print time, material use); and what could make it fail (overhangs, bridges, a tall part on a small base, warping for this material and footprint, thin or tiny features, stringing). Put this in \"analysis\".",
+        "STEP 2 - DECIDE every area below from that analysis. Give a settings row for each key you decide, even when your value happens to match what Orca has now (the person wants to see the whole plan; matching rows are shown as already set). The current settings are only the starting point for \"from\" - they are often the designer's profile for a different printer, or a generic default, and are not a reason to keep a value. Each \"why\" must point to something in this model, this printer or this filament, not a general habit.",
+        *[f"  - {a}: {d}." for a, d in DECISION_AREAS],
+        "SPEEDS: spend time only where someone will see it, and never slow a whole print down for detail it does not have. Visible detail, small parts and short layers want slower outer walls and top surfaces; large, simple or hidden areas want inner walls, infill and solid infill as fast as the filament allows. The flow limit is speed (mm/s) x line width (mm) x layer height (mm) <= filament_max_volumetric_speed (mm3/s): work it out from the numbers given, stay just under it for hidden features, and say the mm3/s in \"why\" when a speed is set by that limit. Never exceed the printer's max speeds, and scale speeds, layer heights and line widths to the nozzle diameter given. Temperatures follow the filament in the slots, not the designer's file.",
         house_line(R, ctx),
         "These keys can be applied with one click, so prefer them: " + ", ".join(TUNE) + ". Other Orca keys are allowed but are shown as advice to set by hand.",
         "Write in American English (color, not colour).",
         "Answer with ONE JSON object and nothing else, no code fence, this shape:",
-        '{"summary":"one sentence on what this model needs","settings":[{"key":"brim_width","label":"Brim width","value":"8 mm","set":"8","from":"5 mm","why":"tall part on a small base"}],"structural":{"is":false,"why":null},"watch":["short warnings, most important first"],"orientation":"one sentence, or null if the plate is fine as is"}',
-        'settings: at most 14 entries, most consequential first; "from" is the current value when yours differs, else null; "why" under 20 words. watch: at most 5. Keep values in the units Orca shows.',
+        '{"analysis":{"object":"what it is","use":"how it will be used","priorities":["what matters most for this print, most important first"],"risks":["what could make it fail"]},"summary":"one sentence on the plan","settings":[{"key":"brim_width","label":"Brim width","value":"8 mm","set":"8","from":"5 mm","why":"tall part on a small base"}],"structural":{"is":false,"why":null},"watch":["short warnings, most important first"],"orientation":"one sentence, or null if the plate is fine as is"}',
+        f'analysis: priorities and risks at most 4 each, a few words each. settings: at most {MAX_SETTINGS} entries, grouped by the areas above in that order; "from" is the current value when yours differs, else null; "why" under 20 words. watch: at most 5. Keep values in the units Orca shows.',
         '"set" is the exact value Orca stores for that key, with no units: plain numbers (0.12, 220, 3), percentages with a % sign (15%), on/off as 1 or 0, and choices as Orca\'s internal value (tree(auto), normal(auto), auto_brim, outer_only, brim_ears, no_brim, aligned, no ironing). One value per key - never a range or a list. Use null for advice that is not a single Orca setting.',
     ])
+
+
+def parse_analysis(a):
+    """The AI's read of the model: {object, use, priorities, risks}, or None."""
+    if not isinstance(a, dict):
+        return None
+    txt = lambda v: str(v).strip()[:200] if v is not None and str(v).strip() else None
+    lst = lambda v: [str(x).strip()[:120] for x in (v if isinstance(v, list) else []) if x is not None and str(x).strip()][:4]
+    out = {"object": txt(a.get("object")), "use": txt(a.get("use")), "priorities": lst(a.get("priorities")), "risks": lst(a.get("risks"))}
+    return out if any(out.values()) else None
 
 
 def parse_suggestion(text):
@@ -1694,7 +1757,7 @@ def parse_suggestion(text):
         return None
     st = lambda v: None if v is None else str(v)
     rows = []
-    for x in (j.get("settings") if isinstance(j.get("settings"), list) else [])[:14]:
+    for x in (j.get("settings") if isinstance(j.get("settings"), list) else [])[:MAX_SETTINGS]:
         if not isinstance(x, dict):
             continue
         r = {"key": st(x.get("key")) or "", "label": st(x.get("label")) or st(x.get("key")) or "", "value": st(x.get("value")) or "",
@@ -1705,6 +1768,7 @@ def parse_suggestion(text):
     structural = ({"is": sj.get("is") is True or sj.get("is") == "true", "why": st(sj.get("why"))} if isinstance(sj, dict)
                   else {"is": sj is True, "why": None})
     out = {
+        "analysis": parse_analysis(j.get("analysis")),
         "summary": st(j.get("summary")) or "",
         "settings": rows,
         "watch": [str(w) for w in (j.get("watch") if isinstance(j.get("watch"), list) else [])[:5] if w],
@@ -1721,8 +1785,12 @@ _NULLABLE_STR = {"type": ["string", "null"]}
 RESPONSE_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["summary", "settings", "structural", "watch", "orientation"],
+    "required": ["analysis", "summary", "settings", "structural", "watch", "orientation"],
     "properties": {
+        "analysis": {"type": "object", "additionalProperties": False, "required": ["object", "use", "priorities", "risks"],
+                     "properties": {"object": {"type": "string"}, "use": {"type": "string"},
+                                    "priorities": {"type": "array", "items": {"type": "string"}},
+                                    "risks": {"type": "array", "items": {"type": "string"}}}},
         "summary": {"type": "string"},
         "settings": {"type": "array", "items": {
             "type": "object",
@@ -2830,13 +2898,14 @@ def build_record(file_3mf, project_name, ps, fp, suggestion, applied_rows, provi
         "model": model,
         "source": source,   # "ai", "cache" (same answer as before) or "library" (reused)
         "original": original or None,
+        "analysis": sug.get("analysis"),
         "summary": sug.get("summary") or "",
         "structural": sug.get("structural"),
         "watch": list(sug.get("watch") or []),
         "orientation": sug.get("orientation"),
         "changed": [{"key": r["key"], "label": r.get("label") or r["key"], "from": r.get("current"),
                      "to": r.get("set"), "why": r.get("why") or ""} for r in applied_rows or []],
-        "suggestion": {k: sug.get(k) for k in ("summary", "settings", "structural", "watch", "orientation")},
+        "suggestion": {k: sug.get(k) for k in ("analysis", "summary", "settings", "structural", "watch", "orientation")},
     }
 
 
@@ -2928,7 +2997,7 @@ def reuse_suggestion(rec):
     if not isinstance(s, dict) or not isinstance(s.get("settings"), list):
         return None
     st = s.get("structural") if isinstance(s.get("structural"), dict) else {"is": False, "why": None}
-    return {"summary": str(s.get("summary") or ""), "settings": [x for x in s["settings"] if isinstance(x, dict)],
+    return {"analysis": parse_analysis(s.get("analysis")), "summary": str(s.get("summary") or ""), "settings": [x for x in s["settings"] if isinstance(x, dict)],
             "structural": {"is": bool(st.get("is")), "why": st.get("why")},
             "watch": [str(w) for w in (s.get("watch") or [])][:5], "orientation": s.get("orientation")}
 
@@ -3146,6 +3215,13 @@ function renderResult(){
   if(!r){box.innerHTML=convNote();return;}
   const applyRows=r.rows.filter(x=>x.status==='apply');
   let h=convNote()+'<div class="card"><p class="summary">'+esc(r.summary)+'</p><div class="facts">'+esc(factsLine(r.facts))+'</div>';
+  const an=r.analysis;
+  if(an){
+    h+='<h2>Analysis</h2>';
+    if(an.object||an.use) h+='<div>'+esc([an.object,an.use].filter(Boolean).join(' - '))+'</div>';
+    if(an.priorities&&an.priorities.length) h+='<div class="why">Priorities: '+an.priorities.map(esc).join(' · ')+'</div>';
+    if(an.risks&&an.risks.length) h+='<div class="why">Risks: '+an.risks.map(esc).join(' · ')+'</div>';
+  }
   if(r.structural&&r.structural.is) h+='<div style="margin-top:6px"><span class="badge on">Structural</span> <span class="why">'+esc(r.structural.why||'')+'</span></div>';
   h+='<table>';
   for(const x of r.rows){
