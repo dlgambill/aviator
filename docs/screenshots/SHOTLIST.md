@@ -14,7 +14,7 @@ at least 1600 px wide for the hero.
 | Slot | File | What to show |
 | --- | --- | --- |
 | 01 | `01-hero.png` | OrcaSlicer with a model on the plate and Aviator docked on the right, showing a finished settings sheet (Analysis visible). The picture for the top of the README. |
-| 02 | `02-install-local-plugin.png` | Plugins dialog with the arrow menu next to Browse plugins open and **Install local plugin** visible. |
+| 02 | `02-install-local-plugin.png` | Plugins dialog with the arrow menu next to Install plugin open and **Install local plugin** visible. |
 | 03 | `03-permissions.png` | OrcaSlicer's permission prompt for Aviator (network host and library folder). Only if it can be shown without changing anyone's saved grants; otherwise skip. |
 | 04 | `04-settings-key.png` | Aviator Settings: provider chosen, key field masked, the success message after **Test key**, model menu. |
 | 05 | `05-flight-progress.png` | Flight running, steps list part way through. |
