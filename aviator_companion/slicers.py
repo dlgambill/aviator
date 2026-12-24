@@ -5,7 +5,7 @@ how its 3MF names itself, and which of Aviator's settings it does not know. On t
 a setting is only written when the project's own settings (a full dump the slicer wrote) carry
 that key, so a key a flavor does not know is dropped, never written, even if the table misses it.
 
-Install locations and program names marked "verified" come from Danny's own Windows setup or
+Install locations and program names marked "verified" come from a real Windows test setup or
 the slicer's published packages; the rest are the usual locations, and a manual path
 ("config set slicer ...") always wins.
 """
@@ -470,7 +470,7 @@ def import_model(exe, model, out_3mf, presets, run=subprocess.run, timeout=300, 
 
 
 # ---- is that slicer open right now? ----------------------------------------------------------
-# On Danny's computer an open Snapmaker Orca window closed a few minutes after the companion ran
+# During testing an open Snapmaker Orca window closed a few minutes after the companion ran
 # that slicer's command line. It is not proven that the two are linked, so until it is ruled out
 # the companion asks before running a slicer's command line while the same slicer is open.
 def _program_name(exe):
