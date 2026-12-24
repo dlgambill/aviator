@@ -63,7 +63,7 @@ def test_migrate_config_runs_once():
     assert moved and c["migratedFrom"] == "AI Settings Advisor" and c["api_key"] == OLD["api_key"]
     assert A.key_for(c, "anthropic", {}) == (OLD["api_key"], "saved")
     assert A.model_for(c, "anthropic") == "claude-sonnet-5-5"
-    assert A.prefs_base(c) is A.PREFS_LEGACY                               # 0.3's house defaults kept
+    assert A.prefs_base(c) is A.PREFS_OFF                                  # 0.7: no fixed rules carried over
     assert A.migrate_config({"provider": "gemini"}, OLD, "0.5.0") == ({"provider": "gemini"}, False)
     assert A.migrate_config({}, OLD, "0.5.0") == ({}, False)               # reset to defaults later: not refilled
     assert A.migrate_config({}, None, "") == ({}, False)
