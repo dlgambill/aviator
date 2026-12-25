@@ -25,4 +25,4 @@ at least 1600 px wide for the hero.
 | 10 | `10-library.png` | The **Library** list expanded at the bottom of the panel. |
 | 11 | `11-companion.png` | The companion window with a settings sheet for a project. |
 
-**Status 2026-12-24:** 02 and 04-10 are in (OrcaSlicer 2.5.4, built-in 3DBenchy, Aviator 0.8.0). Still open: 01 hero (the 3D view captures grey while the PC is locked), 03 permission prompt (needs a fresh install or reset grants), 11 companion (needs the slicers closed). Their README slots are hidden comments until then.
+**Status 2026-12-25:** 01, 02 and 04-11 are in (OrcaSlicer 2.5.4, built-in 3DBenchy, Aviator 0.8.0; the companion shot reuses the Benchy answer from a scratch library, no AI call). Still open: 03 permission prompt, which needs a fresh install or reset grants, so it is skipped for now. Its README slot stays a hidden comment.
