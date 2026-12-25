@@ -125,6 +125,9 @@ def build(out_dir: str = os.path.join(ROOT, "dist"), companion: bool = False) ->
         readme = os.path.join(ROOT, "README.md")
         if os.path.exists(readme):
             z.write(readme, "README.md")
+        lic = os.path.join(ROOT, "LICENSE")
+        if os.path.exists(lic):
+            z.write(lic, "LICENSE")
     return [py, zpath] + ([build_companion(out_dir, m["version"])] if companion else [])
 
 

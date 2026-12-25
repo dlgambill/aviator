@@ -8,6 +8,8 @@
 # author = "Conduit Lab"
 # version = "0.8.2"
 # ///
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Conduit Lab. See LICENSE.
 """Aviator - an OrcaSlicer 2.5 plugin.
 
 One file, Python standard library only, nothing else to install or run:
