@@ -233,7 +233,7 @@ When a preset leaves a value out, Aviator assumes a conservative one (a 0.4 mm n
 
 These three flights are the only costs measured so far. Yours will differ with the model you pick, the file (more parts and detail mean a longer brief) and the version (0.7 and later ask the AI for a fuller plan, which can mean a longer answer).
 
-**Prices per million tokens**, from each provider's own pricing page on 2026-12-24 (input / output, US dollars). Check the provider's page before you rely on them; providers change prices.
+**Prices per million tokens**, from each provider's own pricing page, last checked 2026-12-25 (input / output, US dollars). Check the provider's page before you rely on them; providers change prices.
 
 | Model in Aviator | Input | Output | Compared with the measured Opus flight |
 | --- | --- | --- | --- |
