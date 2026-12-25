@@ -20,7 +20,7 @@ def test_build_writes_the_plugin_file_and_a_zip(tmp_path):
     with open(py, "rb") as f, open(os.path.join(ROOT, "aviator.py"), "rb") as g:
         assert f.read() == g.read()
     with zipfile.ZipFile(zp) as z:
-        assert sorted(z.namelist()) == ["README.md", "aviator.py"]
+        assert sorted(z.namelist()) == ["LICENSE", "README.md", "aviator.py"]
     assert os.path.basename(zp) == f"aviator-{A.PLUGIN_VERSION}.zip"
 
 
