@@ -5,11 +5,11 @@
 # [tool.orcaslicer.plugin]
 # name = "Aviator"
 # description = "Press Flight to measure the plate, ask Claude, Gemini or OpenAI which settings it needs, apply the ones you tick, and keep an optimized copy in your library."
-# author = "Conduit Lab"
-# version = "0.8.2"
+# author = "Danny Gambill"
+# version = "0.8.3"
 # ///
 # SPDX-License-Identifier: MIT
-# Copyright (c) 2026 Conduit Lab. See LICENSE.
+# Copyright (c) 2026 Danny Gambill. See LICENSE.
 """Aviator - an OrcaSlicer 2.5 plugin.
 
 One file, Python standard library only, nothing else to install or run:
@@ -78,7 +78,7 @@ try:
 except ImportError:  # imported by the offline tests
     orca = None
 
-PLUGIN_VERSION = "0.8.2"
+PLUGIN_VERSION = "0.8.3"
 PROMPT_VERSION = "aviator 0.4"  # 0.4: analysis first, a full plan across every area, preferences only when set
 
 API_DEFAULT = "https://api.anthropic.com"
