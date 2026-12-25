@@ -6,9 +6,7 @@ Aviator is a free plugin for OrcaSlicer. Open a model, press **Flight**, and the
 
 > **Public beta.** Aviator works and is in daily use, but it is new. Read the settings sheet before you apply it, and please [report problems](../../issues) with your OrcaSlicer version and the message the panel showed. See [What has been tested](#what-has-been-tested).
 
-<!-- SCREENSHOT SLOT 01: docs/screenshots/01-hero.png
 ![Aviator docked beside OrcaSlicer's 3D view, showing a finished settings sheet](docs/screenshots/01-hero.png)
--->
 
 - **One file, nothing else to install.** The plugin is a single Python file that runs inside OrcaSlicer, using only Python's standard library.
 - **Your key, your account.** Aviator has no server and collects nothing. It talks only to the AI provider you choose.
@@ -307,9 +305,7 @@ The companion does what the plugin does for slicers that cannot load plugins: **
 
 It uses the same measurements, AI prompt, providers, safety rules, house rules and library as the plugin (it runs the plugin's own file, `aviator.py`, as its engine), so a model you optimized with one is recognized by the other.
 
-<!-- SCREENSHOT SLOT 11: docs/screenshots/11-companion.png
 ![The Aviator companion window with a settings sheet](docs/screenshots/11-companion.png)
--->
 
 ### What you need
 
