@@ -2,7 +2,7 @@
 
 **Press one button and let AI work out the best slicer settings for the model in front of you.**
 
-Aviator is a free plugin for OrcaSlicer. Open a model, press **Flight**, and the AI you choose (Claude, Gemini or OpenAI, with your own API key) studies the model: what it is, how it will be used, what matters most for this print and what could make it fail. Then it picks the settings for this model, explains each one, and lets you tick the ones you want. Aviator also keeps an optimized copy in a library folder, so the next time you print that model the settings are already done, with no second AI call.
+Aviator is a free, open-source ([MIT](LICENSE)) plugin for OrcaSlicer. Open a model, press **Flight**, and the AI you choose (Claude, Gemini or OpenAI, with your own API key) studies the model: what it is, how it will be used, what matters most for this print and what could make it fail. Then it picks the settings for this model, explains each one, and lets you tick the ones you want. Aviator also keeps an optimized copy in a library folder, so the next time you print that model the settings are already done, with no second AI call.
 
 > **Public beta.** Aviator works and is in daily use, but it is new. Read the settings sheet before you apply it, and please [report problems](../../issues) with your OrcaSlicer version and the message the panel showed. See [What has been tested](#what-has-been-tested).
 
@@ -420,5 +420,4 @@ runs the offline tests (only pytest is needed; the provider tests mock every HTT
 
 ## License
 
-<!-- DECISION FOR THE OWNER: choose a license before the repository goes public. -->
-_License to be announced before the public release._ Until one is added, all rights are reserved by the author.
+Aviator is free and open source under the [MIT License](LICENSE). You may use, copy, change and share it, including in commercial work, as long as the copyright and license notice stay with it. It comes with no warranty: you are responsible for what you print and for what your AI provider charges you.
